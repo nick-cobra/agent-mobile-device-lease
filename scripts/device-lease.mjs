@@ -59,9 +59,12 @@ import {
 // `device-lease --version` / `device-lease version` print this package's own
 // version and exit before any flag parsing, lease-registry access or owner
 // resolution, so they work with no registry and no --platform (#25).
-if (process.argv.includes("--version") || process.argv[2] === "version") {
+// Only the command position counts, so `exec ... -- tool --version` still reaches
+// the delegated tool. The write is awaited before exiting so a slow reader still
+// receives the whole line.
+if (process.argv[2] === "--version" || process.argv[2] === "version") {
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  process.stdout.write(`${manifest.version}\n`);
+  await new Promise((resolveWrite) => process.stdout.write(`${manifest.version}\n`, resolveWrite));
   process.exit(0);
 }
 

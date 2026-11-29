@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -2211,9 +2211,13 @@ describe("device-lease --version (#25)", () => {
         AMDL_FS_LOG: log,
         NODE_OPTIONS: `--import ${pathToFileURL(hook).href}`,
       };
+      // macOS reports the temp directory both as /var/... and /private/var/...
+      const registries = [registry, path.join(await realpath(dir), path.basename(registry))];
       const touched = async () =>
         existsSync(log)
-          ? (await readFile(log, "utf8")).split("\n").filter((line) => line === registry || line.startsWith(`${registry}${path.sep}`))
+          ? (await readFile(log, "utf8"))
+              .split("\n")
+              .filter((line) => registries.some((root) => line === root || line.startsWith(`${root}${path.sep}`)))
           : [];
       for (const form of FORMS) {
         assertVersion(await runCli(form, env));
@@ -2223,7 +2227,52 @@ describe("device-lease --version (#25)", () => {
       // so the probe really observes such access.
       await runCli(["list", "--platform", "android", "--json"], env);
       assert.notDeepEqual(await touched(), [], "the fs probe did not observe the list command");
+      // Controls: Buffer and relative path arguments are resolved and logged too.
+      for (const access of [
+        `require("node:fs").existsSync(Buffer.from(${JSON.stringify(registry)}))`,
+        `require("node:fs").existsSync(${JSON.stringify(path.basename(registry))})`,
+      ]) {
+        await rm(log, { force: true });
+        await new Promise((resolvePromise) =>
+          spawn(process.execPath, ["-e", access], {
+            cwd: dir,
+            env: { ...process.env, ...env },
+            stdio: "ignore",
+          }).on("close", resolvePromise),
+        );
+        assert.notDeepEqual(await touched(), [], `the fs probe missed: ${access}`);
+      }
     });
+  });
+
+  it("delivers the version to a reader that drains stdout late (AC 1)", async () => {
+    for (const form of FORMS) {
+      const child = spawn(process.execPath, [scriptPath, ...form], { stdio: ["ignore", "pipe", "ignore"] });
+      child.stdout.pause();
+      // Start reading only after the process has exited.
+      const { code, stdout } = await new Promise((resolvePromise) =>
+        child.on("exit", (exitCode) => {
+          let text = "";
+          child.stdout.setEncoding("utf8");
+          child.stdout.on("data", (chunk) => {
+            text += chunk;
+          });
+          child.stdout.on("end", () => resolvePromise({ code: exitCode, stdout: text }));
+          child.stdout.resume();
+        }),
+      );
+      assert.equal(code, 0);
+      assert.equal(stdout, `${packageVersion}\n`, `${form[0]} lost output to a late reader`);
+    }
+  });
+
+  it("leaves --version after the exec separator to the delegated command", async () => {
+    const result = await runCli(
+      ["exec", "--platform", "android", "--no-boot", "--wait-seconds", "0", "--", process.execPath, "-e", "process.stdout.write('delegated')", "--version"],
+      { MOBILE_DEVICE_LEASE_DIR: path.join(tmpdir(), `mobile-version-absent-${process.pid}`) },
+    );
+    assert.notEqual(result.stdout, `${packageVersion}\n`, "the lease CLI answered the delegated --version");
+    assert.notEqual(result.code, 0, "exec without a lease must not succeed as a version query");
   });
 
   it("lists --version in the usage text (AC 3)", async () => {
@@ -2240,13 +2289,19 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 const append = fs.appendFileSync.bind(fs);
 const logFile = process.env.AMDL_FS_LOG;
 let recording = false;
 const record = (value) => {
   if (!logFile || recording) return;
-  const p = value instanceof URL ? fileURLToPath(value) : typeof value === "string" ? value : null;
-  if (!p) return;
+  const raw =
+    value instanceof URL ? fileURLToPath(value)
+    : Buffer.isBuffer(value) ? value.toString()
+    : typeof value === "string" ? (value.startsWith("file:") ? fileURLToPath(value) : value)
+    : null;
+  if (!raw) return;
+  const p = resolve(process.cwd(), raw);
   recording = true;
   try { append(logFile, p + "\\n"); } finally { recording = false; }
 };
