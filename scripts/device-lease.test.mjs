@@ -2233,6 +2233,10 @@ describe("device-lease --version (#25)", () => {
         `require("node:fs").existsSync(${JSON.stringify(path.basename(registry))})`,
         `try { require("node:fs").readlinkSync(${JSON.stringify(registry)}) } catch {}`,
         `require("node:fs/promises").readlink(${JSON.stringify(registry)}).catch(() => {})`,
+        `try { require("node:fs").appendFileSync(${JSON.stringify(path.join(registry, "x"))}, "") } catch {}`,
+        `try { require("node:fs").openAsBlob(${JSON.stringify(registry)}).catch(() => {}) } catch {}`,
+        `try { require("node:fs").realpathSync.native(${JSON.stringify(registry)}) } catch {}`,
+        `require("node:fs").realpath.native(${JSON.stringify(registry)}, () => {})`,
       ]) {
         await rm(log, { force: true });
         await new Promise((resolvePromise) =>
@@ -2244,6 +2248,29 @@ describe("device-lease --version (#25)", () => {
         );
         assert.notDeepEqual(await touched(), [], `the fs probe missed: ${access}`);
       }
+      // Coverage: no function of node:fs or node:fs/promises (nor a function-valued
+      // property such as realpathSync.native) is left unwrapped by the probe.
+      const unwrapped = await new Promise((resolvePromise) => {
+        let out = "";
+        const child = spawn(
+          process.execPath,
+          [
+            "-e",
+            `const P = Symbol.for("amdl.fsProbe"), missed = [];
+            const scan = (label, target) => { for (const key of Object.keys(target)) { const v = target[key];
+              if (typeof v !== "function" || /^[A-Z]/.test(key)) continue;
+              if (!v[P]) missed.push(label + key);
+              for (const inner of Object.keys(v)) if (typeof v[inner] === "function" && !/^[A-Z]/.test(inner) && !v[inner][P]) missed.push(label + key + "." + inner); } };
+            scan("fs.", require("node:fs")); scan("fs/promises.", require("node:fs/promises"));
+            if (typeof require("node:fs").realpathSync.native !== "function") missed.push("realpathSync.native absent");
+            process.stdout.write(JSON.stringify(missed));`,
+          ],
+          { cwd: dir, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "inherit"] },
+        );
+        child.stdout.on("data", (chunk) => (out += chunk));
+        child.on("close", () => resolvePromise(out));
+      });
+      assert.deepEqual(JSON.parse(unwrapped), [], "the fs probe left functions unwrapped");
       // A "file:" string is a literal relative path, logged where Node resolves it.
       await rm(log, { force: true });
       await new Promise((resolvePromise) =>
@@ -2313,12 +2340,16 @@ describe("device-lease --version (#25)", () => {
   });
 });
 
-// Test-only --import hook: wraps every path-taking node:fs and node:fs/promises
-// function (all functions except the file-descriptor forms, streams' internals
-// and constructors) and appends each path argument, resolved against the working
-// directory, to $AMDL_FS_LOG. Strings and Buffers are literal filesystem paths
-// (a "file:" string is a relative path, as Node treats it); URL objects are
-// converted. The two-path functions (rename, copy, link, symlink, cp) log both.
+// Test-only --import hook: wraps every function property of node:fs and
+// node:fs/promises, and every function-valued property of those functions (such
+// as realpath.native and realpathSync.native, which stay present), except class
+// constructors. Each call appends its path argument, resolved against the
+// working directory, to $AMDL_FS_LOG; the two-path functions (rename, copy, link,
+// symlink, cp) log both. Strings and Buffers are literal filesystem paths (a
+// "file:" string is a relative path, as Node treats it); URL objects are
+// converted; file descriptors and handles are not paths and are not logged, so a
+// handle can only be reached through a call whose path was logged. A control test
+// lists any function the hook left unwrapped and requires that list to be empty.
 const FS_PROBE = `
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -2335,13 +2366,22 @@ const record = (value) => {
   recording = true;
   try { append(logFile, resolve(process.cwd(), raw) + "\\n"); } finally { recording = false; }
 };
-const FD = /^(f[a-z]|close|read$|readSync$|readv|write$|writeSync$|writev|openAsBlob)/;
 const TWO = /^(rename|copyFile|link|symlink|cp)/;
+const PROBE = Symbol.for("amdl.fsProbe");
+const instrument = (name, original) => {
+  const wrapper = function (...args) { record(args[0]); if (TWO.test(name)) record(args[1]); return original.apply(this, args); };
+  for (const key of Object.keys(original)) {
+    const value = original[key];
+    wrapper[key] = typeof value === "function" && !/^[A-Z]/.test(key) ? instrument(name, value) : value;
+  }
+  wrapper[PROBE] = true;
+  return wrapper;
+};
 const wrap = (target) => {
   for (const name of Object.keys(target)) {
     const original = target[name];
-    if (typeof original !== "function" || /^[A-Z]/.test(name) || FD.test(name) || name === "appendFileSync") continue;
-    target[name] = function (...args) { record(args[0]); if (TWO.test(name)) record(args[1]); return original.apply(this, args); };
+    if (typeof original !== "function" || /^[A-Z]/.test(name)) continue;
+    target[name] = instrument(name, original);
   }
 };
 wrap(fs);
