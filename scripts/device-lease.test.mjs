@@ -2124,11 +2124,11 @@ describe("device-lease --version (#25)", () => {
   ).version;
   const FORMS = [["--version"], ["version"]];
 
-  function runCli(args, env = {}, { unset = [] } = {}) {
+  function runCli(args, env = {}, { unset = [], nodeArgs = [] } = {}) {
     return new Promise((resolvePromise) => {
       const childEnv = { ...process.env, ...env };
       for (const key of unset) delete childEnv[key];
-      const child = spawn(process.execPath, [scriptPath, ...args], {
+      const child = spawn(process.execPath, [...nodeArgs, scriptPath, ...args], {
         env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -2219,14 +2219,29 @@ describe("device-lease --version (#25)", () => {
               .split("\n")
               .filter((line) => registries.some((root) => line === root || line.startsWith(`${root}${path.sep}`)))
           : [];
+      // The registry exists, with a platform directory a reader would enumerate.
+      await mkdir(path.join(registry, "android"), { recursive: true });
+      const packageJson = path.join(await realpath(path.dirname(path.dirname(fileURLToPath(import.meta.url)))), "package.json");
       for (const form of FORMS) {
+        await rm(log, { force: true });
         assertVersion(await runCli(form, env));
+        // The hook was active in this child: it logged the version read of package.json.
+        const logged = existsSync(log) ? (await readFile(log, "utf8")).split("\n") : [];
+        assert.ok(
+          logged.some((line) => line === packageJson || line.endsWith(`${path.sep}package.json`)),
+          `${form[0]}: the fs probe was not active (no package.json read logged)`,
+        );
         assert.deepEqual(await touched(), [], `${form[0]} touched the registry`);
       }
-      // Control: a registry-reading command under the same probe logs the registry,
-      // so the probe really observes such access.
-      await runCli(["list", "--platform", "android", "--json"], env);
-      assert.notDeepEqual(await touched(), [], "the fs probe did not observe the list command");
+      // Control: a registry-reading command under the same probe, from a fresh log,
+      // succeeds and logs a path inside the registry, so the probe observes such access.
+      await rm(log, { force: true });
+      const listed = await runCli(["list", "--platform", "android", "--json"], env);
+      assert.equal(listed.code, 0, listed.stderr);
+      assert.ok(
+        (await touched()).some((line) => registries.some((root) => line.startsWith(`${root}${path.sep}`))),
+        "the fs probe did not observe the list command reading inside the registry",
+      );
       // Controls: Buffer, relative and symlink-reading accesses are logged too.
       for (const access of [
         `require("node:fs").existsSync(Buffer.from(${JSON.stringify(registry)}))`,
@@ -2237,15 +2252,21 @@ describe("device-lease --version (#25)", () => {
         `try { require("node:fs").openAsBlob(${JSON.stringify(registry)}).catch(() => {}) } catch {}`,
         `try { require("node:fs").realpathSync.native(${JSON.stringify(registry)}) } catch {}`,
         `require("node:fs").realpath.native(${JSON.stringify(registry)}, () => {})`,
+        `require("node:util").promisify(require("node:fs").exists)(${JSON.stringify(registry)})`,
+        `require("node:fs").globSync("*", { cwd: ${JSON.stringify(registry)} })`,
+        `require("node:fs").glob("*", { cwd: ${JSON.stringify(registry)} }, () => {})`,
+        `(async () => { for await (const _ of require("node:fs/promises").glob("*", { cwd: ${JSON.stringify(registry)} })); })().catch(() => {})`,
+        `new (require("node:fs").ReadStream)(${JSON.stringify(registry)}).on("error", () => {})`,
       ]) {
         await rm(log, { force: true });
-        await new Promise((resolvePromise) =>
+        const code = await new Promise((resolvePromise) =>
           spawn(process.execPath, ["-e", access], {
             cwd: dir,
             env: { ...process.env, ...env },
             stdio: "ignore",
           }).on("close", resolvePromise),
         );
+        assert.equal(code, 0, `the control exited ${code}: ${access}`);
         assert.notDeepEqual(await touched(), [], `the fs probe missed: ${access}`);
       }
       // Coverage: no function of node:fs or node:fs/promises (nor a function-valued
@@ -2257,12 +2278,19 @@ describe("device-lease --version (#25)", () => {
           [
             "-e",
             `const P = Symbol.for("amdl.fsProbe"), missed = [];
-            const scan = (label, target) => { for (const key of Object.keys(target)) { const v = target[key];
-              if (typeof v !== "function" || /^[A-Z]/.test(key)) continue;
-              if (!v[P]) missed.push(label + key);
-              for (const inner of Object.keys(v)) if (typeof v[inner] === "function" && !/^[A-Z]/.test(inner) && !v[inner][P]) missed.push(label + key + "." + inner); } };
+            const SKIP = new Set(["length", "name", "prototype", "arguments", "caller"]);
+            const scan = (label, target) => { for (const key of Reflect.ownKeys(target)) {
+              const own = Object.getOwnPropertyDescriptor(target, key);
+              if (!own || !("value" in own) || typeof own.value !== "function") continue;
+              const fn = own.value, name = label + String(key);
+              if (!fn[P]) missed.push(name);
+              for (const inner of Reflect.ownKeys(fn)) { if (SKIP.has(inner)) continue;
+                let v; try { v = fn[inner]; } catch { continue; }
+                if (typeof v === "function" && !v[P]) missed.push(name + "." + String(inner)); } } };
             scan("fs.", require("node:fs")); scan("fs/promises.", require("node:fs/promises"));
-            if (typeof require("node:fs").realpathSync.native !== "function") missed.push("realpathSync.native absent");
+            const fs = require("node:fs");
+            if (typeof fs.realpathSync.native !== "function") missed.push("realpathSync.native absent");
+            if (typeof fs.exists[require("node:util").promisify.custom] !== "function") missed.push("exists promisify.custom absent");
             process.stdout.write(JSON.stringify(missed));`,
           ],
           { cwd: dir, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "inherit"] },
@@ -2271,6 +2299,24 @@ describe("device-lease --version (#25)", () => {
         child.on("close", () => resolvePromise(out));
       });
       assert.deepEqual(JSON.parse(unwrapped), [], "the fs probe left functions unwrapped");
+      // Behaviour: the probe keeps fs.exists's custom promisifier, so the
+      // promise form still resolves true for an existing path and false otherwise.
+      const existsResults = await new Promise((resolvePromise) => {
+        let out = "";
+        const child = spawn(
+          process.execPath,
+          [
+            "-e",
+            `const exists = require("node:util").promisify(require("node:fs").exists);
+            Promise.all([exists(${JSON.stringify(dir)}), exists(${JSON.stringify(path.join(dir, "absent"))})])
+              .then((r) => process.stdout.write(JSON.stringify(r)), (e) => process.stdout.write(JSON.stringify(String(e))));`,
+          ],
+          { cwd: dir, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "inherit"] },
+        );
+        child.stdout.on("data", (chunk) => (out += chunk));
+        child.on("close", () => resolvePromise(out));
+      });
+      assert.deepEqual(JSON.parse(existsResults), [true, false], "promisify(fs.exists) changed under the probe");
       // A "file:" string is a literal relative path, logged where Node resolves it.
       await rm(log, { force: true });
       await new Promise((resolvePromise) =>
@@ -2284,6 +2330,57 @@ describe("device-lease --version (#25)", () => {
         (await readFile(log, "utf8")).split("\n").includes(path.join(await realpath(dir), "file:probe-literal")),
         "the fs probe did not log a file: string as a relative path",
       );
+    });
+  });
+
+  it("needs no registry access under Node's permission model (AC 2)", async () => {
+    await withTemp(async (dir) => {
+      const registry = path.join(dir, "permission-registry");
+      await mkdir(path.join(registry, "android"), { recursive: true });
+      const hook = path.join(dir, "permission-probe.mjs");
+      await writeFile(hook, PERMISSION_PROBE);
+      // Reads are allowed only inside the package (and of the probe hook); nothing
+      // may be written. Node's filesystem layer then denies any registry access.
+      const packageRoot = await realpath(path.dirname(path.dirname(scriptPath)));
+      const hookPath = await realpath(hook);
+      const nodeArgs = [
+        "--permission",
+        `--allow-fs-read=${packageRoot}`,
+        `--allow-fs-read=${hookPath}`,
+        "--import",
+        pathToFileURL(hookPath).href,
+      ];
+      const env = { MOBILE_DEVICE_LEASE_DIR: registry };
+      const registries = [registry, path.join(await realpath(dir), path.basename(registry))];
+      const deniedRegistry = (stderr) =>
+        stderr
+          .split("\n")
+          .filter((line) => line.startsWith("PERMISSION-DENIED "))
+          .some((line) => registries.some((root) => line.endsWith(` ${root}`) || line.includes(` ${root}${path.sep}`)));
+      // Both forms print the version with empty stderr, so no access was denied.
+      for (const form of FORMS) assertVersion(await runCli(form, env, { nodeArgs }));
+      // Control: a registry-reading command under the same flags is denied.
+      const listed = await runCli(["list", "--platform", "android", "--json"], env, { nodeArgs });
+      assert.notEqual(listed.code, 0, "list was not denied under the permission model");
+      assert.match(listed.stderr, /Access to this API has been restricted|ERR_ACCESS_DENIED/);
+      // Where Node publishes denials on its diagnostics channel, the probe reports
+      // every denied access, caught or not: a swallowed registry read still shows.
+      const swallowed = await new Promise((resolvePromise) => {
+        let stderr = "";
+        const child = spawn(
+          process.execPath,
+          [...nodeArgs, "-e", `try { require("node:fs").readdirSync(${JSON.stringify(registry)}) } catch {}`],
+          { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"] },
+        );
+        child.stderr.on("data", (chunk) => (stderr += chunk));
+        child.on("close", (code) => resolvePromise({ code, stderr }));
+      });
+      assert.equal(swallowed.code, 0, swallowed.stderr);
+      const major = Number(process.versions.node.split(".")[0]);
+      if (major >= 24) {
+        assert.ok(deniedRegistry(swallowed.stderr), `the permission probe missed a caught denial: ${swallowed.stderr}`);
+        assert.ok(deniedRegistry(listed.stderr), "the permission probe did not report the list command's denial");
+      }
     });
   });
 
@@ -2340,53 +2437,103 @@ describe("device-lease --version (#25)", () => {
   });
 });
 
-// Test-only --import hook: wraps every function property of node:fs and
-// node:fs/promises, and every function-valued property of those functions (such
-// as realpath.native and realpathSync.native, which stay present), except class
-// constructors. Each call appends its path argument, resolved against the
-// working directory, to $AMDL_FS_LOG; the two-path functions (rename, copy, link,
-// symlink, cp) log both. Strings and Buffers are literal filesystem paths (a
-// "file:" string is a relative path, as Node treats it); URL objects are
-// converted; file descriptors and handles are not paths and are not logged, so a
-// handle can only be reached through a call whose path was logged. A control test
-// lists any function the hook left unwrapped and requires that list to be empty.
+// Test-only --import hook: replaces every function of node:fs and
+// node:fs/promises, constructors included, with a wrapper that records its
+// arguments and then calls or constructs the original. The wrapper copies every
+// own property of the original with its attributes, symbol-keyed ones such as
+// util.promisify.custom included, and the prototype, and instruments each
+// function-valued one the same way (realpath.native, exists[promisify.custom],
+// ...). Each call or construction appends its path argument, resolved against
+// the working directory, to $AMDL_FS_LOG, plus the second path of the two-path
+// functions (rename, copy, link, symlink, cp) and the cwd of any options object
+// (glob, globSync and the promise glob take their directory that way). Strings
+// and Buffers are literal filesystem paths (a "file:" string is a relative path,
+// as Node treats it); URL objects are converted; file descriptors and handles
+// are not paths and are not logged, so a handle can only be reached through a
+// call whose path was logged. A control test lists any function the hook left
+// unwrapped and requires that list to be empty.
 const FS_PROBE = `
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
+import { types } from "node:util";
+const { isAsyncFunction } = types;
 const append = fs.appendFileSync.bind(fs);
 const logFile = process.env.AMDL_FS_LOG;
 let recording = false;
+// Recording never throws and never changes the call it observes.
 const record = (value) => {
   if (!logFile || recording) return;
-  const raw = value instanceof URL ? fileURLToPath(value) : Buffer.isBuffer(value) ? value.toString() : typeof value === "string" ? value : null;
-  if (!raw) return;
   recording = true;
-  try { append(logFile, resolve(process.cwd(), raw) + "\\n"); } finally { recording = false; }
+  try {
+    const raw = value instanceof URL ? (value.protocol === "file:" ? fileURLToPath(value) : null)
+      : Buffer.isBuffer(value) ? value.toString() : typeof value === "string" ? value : null;
+    if (raw) append(logFile, resolve(process.cwd(), raw) + "\\n");
+  } catch {} finally { recording = false; }
 };
 const TWO = /^(rename|copyFile|link|symlink|cp)/;
 const PROBE = Symbol.for("amdl.fsProbe");
-const instrument = (name, original) => {
-  const wrapper = function (...args) { record(args[0]); if (TWO.test(name)) record(args[1]); return original.apply(this, args); };
-  for (const key of Object.keys(original)) {
-    const value = original[key];
-    wrapper[key] = typeof value === "function" && !/^[A-Z]/.test(key) ? instrument(name, value) : value;
+const recordArgs = (name, args) => {
+  record(args[0]);
+  if (TWO.test(name)) record(args[1]);
+  // glob takes its directory as options.cwd; read only a plain data property,
+  // so no getter runs earlier than Node would run it.
+  if (/^glob/.test(name)) {
+    try {
+      const cwd = args[1] && typeof args[1] === "object" ? Object.getOwnPropertyDescriptor(args[1], "cwd") : undefined;
+      if (cwd && "value" in cwd) record(cwd.value);
+    } catch {}
   }
-  wrapper[PROBE] = true;
+};
+const wrapped = new WeakMap();
+const instrument = (name, original) => {
+  if (wrapped.has(original)) return wrapped.get(original);
+  // An async original gets an async wrapper, so util.types.isAsyncFunction holds.
+  const wrapper = isAsyncFunction(original)
+    ? async function (...args) { recordArgs(name, args); return Reflect.apply(original, this, args); }
+    : function (...args) {
+        recordArgs(name, args);
+        return new.target ? Reflect.construct(original, args, new.target) : Reflect.apply(original, this, args);
+      };
+  wrapped.set(original, wrapper);
+  Object.setPrototypeOf(wrapper, Object.getPrototypeOf(original));
+  for (const key of Reflect.ownKeys(original)) {
+    if (key === "arguments" || key === "caller") continue;
+    const own = Reflect.getOwnPropertyDescriptor(original, key);
+    if ("value" in own && typeof own.value === "function" && key !== "constructor") own.value = instrument(name, own.value);
+    Object.defineProperty(wrapper, key, own);
+  }
+  Object.defineProperty(wrapper, PROBE, { value: true });
+  // Constructors: instances keep reporting the exported class as their constructor.
+  const proto = original.prototype;
+  if (proto && Object.getOwnPropertyDescriptor(proto, "constructor")?.value === original) {
+    try { Object.defineProperty(proto, "constructor", { value: wrapper, writable: true, configurable: true, enumerable: false }); } catch {}
+  }
   return wrapper;
 };
 const wrap = (target) => {
-  for (const name of Object.keys(target)) {
-    const original = target[name];
-    if (typeof original !== "function" || /^[A-Z]/.test(name)) continue;
-    target[name] = instrument(name, original);
+  for (const key of Reflect.ownKeys(target)) {
+    const own = Reflect.getOwnPropertyDescriptor(target, key);
+    if (!own || !("value" in own) || typeof own.value !== "function" || !own.writable) continue;
+    target[key] = instrument(String(key), own.value);
   }
 };
 wrap(fs);
 wrap(fsp);
 syncBuiltinESMExports();
+`;
+
+// Test-only --import hook for permission-model runs: Node publishes each denied
+// filesystem access on the "node:permission-model:fs" diagnostics channel (Node
+// 24; Node 22 does not), and the hook writes one "PERMISSION-DENIED <permission>
+// <resource>" line to stderr per denial, whether or not the caller catches it.
+const PERMISSION_PROBE = `
+import dc from "node:diagnostics_channel";
+dc.subscribe("node:permission-model:fs", (message) => {
+  process.stderr.write("PERMISSION-DENIED " + message.permission + " " + message.resource + "\\n");
+});
 `;
 
 // Test-only --import hook: defers the completion of every stdout write by 200 ms
