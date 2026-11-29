@@ -2227,10 +2227,12 @@ describe("device-lease --version (#25)", () => {
       // so the probe really observes such access.
       await runCli(["list", "--platform", "android", "--json"], env);
       assert.notDeepEqual(await touched(), [], "the fs probe did not observe the list command");
-      // Controls: Buffer and relative path arguments are resolved and logged too.
+      // Controls: Buffer, relative and symlink-reading accesses are logged too.
       for (const access of [
         `require("node:fs").existsSync(Buffer.from(${JSON.stringify(registry)}))`,
         `require("node:fs").existsSync(${JSON.stringify(path.basename(registry))})`,
+        `try { require("node:fs").readlinkSync(${JSON.stringify(registry)}) } catch {}`,
+        `require("node:fs/promises").readlink(${JSON.stringify(registry)}).catch(() => {})`,
       ]) {
         await rm(log, { force: true });
         await new Promise((resolvePromise) =>
@@ -2242,37 +2244,66 @@ describe("device-lease --version (#25)", () => {
         );
         assert.notDeepEqual(await touched(), [], `the fs probe missed: ${access}`);
       }
+      // A "file:" string is a literal relative path, logged where Node resolves it.
+      await rm(log, { force: true });
+      await new Promise((resolvePromise) =>
+        spawn(process.execPath, ["-e", 'require("node:fs").existsSync("file:probe-literal")'], {
+          cwd: dir,
+          env: { ...process.env, ...env },
+          stdio: "ignore",
+        }).on("close", resolvePromise),
+      );
+      assert.ok(
+        (await readFile(log, "utf8")).split("\n").includes(path.join(await realpath(dir), "file:probe-literal")),
+        "the fs probe did not log a file: string as a relative path",
+      );
     });
   });
 
-  it("delivers the version to a reader that drains stdout late (AC 1)", async () => {
-    for (const form of FORMS) {
-      const child = spawn(process.execPath, [scriptPath, ...form], { stdio: ["ignore", "pipe", "ignore"] });
-      child.stdout.pause();
-      // Start reading only after the process has exited.
-      const { code, stdout } = await new Promise((resolvePromise) =>
-        child.on("exit", (exitCode) => {
-          let text = "";
-          child.stdout.setEncoding("utf8");
-          child.stdout.on("data", (chunk) => {
-            text += chunk;
-          });
-          child.stdout.on("end", () => resolvePromise({ code: exitCode, stdout: text }));
-          child.stdout.resume();
-        }),
-      );
-      assert.equal(code, 0);
-      assert.equal(stdout, `${packageVersion}\n`, `${form[0]} lost output to a late reader`);
-    }
+  it("waits for the version write to complete before exiting (AC 1)", async () => {
+    await withTemp(async (dir) => {
+      const hook = path.join(dir, "flush-probe.mjs");
+      const log = path.join(dir, "flush.log");
+      await writeFile(hook, FLUSH_PROBE);
+      for (const form of FORMS) {
+        assertVersion(
+          await runCli(form, { AMDL_FLUSH_LOG: log, NODE_OPTIONS: `--import ${pathToFileURL(hook).href}` }),
+        );
+        assert.equal(existsSync(log), false, `${form[0]} exited before its stdout write completed`);
+      }
+    });
   });
 
-  it("leaves --version after the exec separator to the delegated command", async () => {
-    const result = await runCli(
-      ["exec", "--platform", "android", "--no-boot", "--wait-seconds", "0", "--", process.execPath, "-e", "process.stdout.write('delegated')", "--version"],
-      { MOBILE_DEVICE_LEASE_DIR: path.join(tmpdir(), `mobile-version-absent-${process.pid}`) },
-    );
-    assert.notEqual(result.stdout, `${packageVersion}\n`, "the lease CLI answered the delegated --version");
-    assert.notEqual(result.code, 0, "exec without a lease must not succeed as a version query");
+  it("forwards --version after the exec separator to the delegated command", async () => {
+    await withTemp(async (dir) => {
+      const env = {
+        MOBILE_DEVICE_LEASE_DIR: path.join(dir, "leases"),
+        MOBILE_DEVICE_FAKE_CAPACITY: "emulator-5554",
+        MOBILE_DEVICE_OWNER: path.join(dir, "owner"),
+      };
+      const unset = ["MOBILE_DEVICE_TOKEN", "MOBILE_DEVICE_COMPAT_PREFIX", "MOBILE_AVD_POOL_PREFIX"];
+      // A script delegate, so Node itself does not answer --version.
+      const delegate = path.join(dir, "delegate.mjs");
+      await writeFile(delegate, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
+      const acquired = await runCli(
+        ["acquire", "--platform", "android", "--no-boot", "--wait-seconds", "0", "--json"],
+        env,
+        { unset },
+      );
+      assert.equal(acquired.code, 0, acquired.stderr);
+      const lease = JSON.parse(acquired.stdout);
+      try {
+        const result = await runCli(
+          ["exec", "--platform", "android", "--", process.execPath, delegate, "--version"],
+          env,
+          { unset },
+        );
+        assert.equal(result.code, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), ["--version"], "the delegate did not receive --version");
+      } finally {
+        await runCli(["release", "--platform", "android", "--token", lease.token], env, { unset });
+      }
+    });
   });
 
   it("lists --version in the usage text (AC 3)", async () => {
@@ -2282,8 +2313,12 @@ describe("device-lease --version (#25)", () => {
   });
 });
 
-// Test-only --import hook: wraps node:fs path functions and appends every path
-// argument to $AMDL_FS_LOG, so a test can see any attempted registry access.
+// Test-only --import hook: wraps every path-taking node:fs and node:fs/promises
+// function (all functions except the file-descriptor forms, streams' internals
+// and constructors) and appends each path argument, resolved against the working
+// directory, to $AMDL_FS_LOG. Strings and Buffers are literal filesystem paths
+// (a "file:" string is a relative path, as Node treats it); URL objects are
+// converted. The two-path functions (rename, copy, link, symlink, cp) log both.
 const FS_PROBE = `
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -2295,27 +2330,39 @@ const logFile = process.env.AMDL_FS_LOG;
 let recording = false;
 const record = (value) => {
   if (!logFile || recording) return;
-  const raw =
-    value instanceof URL ? fileURLToPath(value)
-    : Buffer.isBuffer(value) ? value.toString()
-    : typeof value === "string" ? (value.startsWith("file:") ? fileURLToPath(value) : value)
-    : null;
+  const raw = value instanceof URL ? fileURLToPath(value) : Buffer.isBuffer(value) ? value.toString() : typeof value === "string" ? value : null;
   if (!raw) return;
-  const p = resolve(process.cwd(), raw);
   recording = true;
-  try { append(logFile, p + "\\n"); } finally { recording = false; }
+  try { append(logFile, resolve(process.cwd(), raw) + "\\n"); } finally { recording = false; }
 };
-const SYNC = ["existsSync", "statSync", "lstatSync", "accessSync", "readdirSync", "readFileSync", "mkdirSync", "writeFileSync", "openSync", "rmSync", "renameSync", "mkdtempSync", "opendirSync", "realpathSync"];
-const ASYNC = ["exists", "stat", "lstat", "access", "readdir", "readFile", "mkdir", "writeFile", "open", "rm", "rename", "mkdtemp", "opendir", "realpath"];
-for (const name of [...SYNC, ...ASYNC]) {
-  const original = fs[name];
-  if (typeof original !== "function") continue;
-  fs[name] = function (...args) { record(args[0]); if (name.startsWith("rename")) record(args[1]); return original.apply(this, args); };
-}
-for (const name of ["stat", "lstat", "access", "readdir", "readFile", "mkdir", "writeFile", "open", "rm", "rename", "mkdtemp", "opendir", "realpath"]) {
-  const original = fsp[name];
-  if (typeof original !== "function") continue;
-  fsp[name] = function (...args) { record(args[0]); if (name === "rename") record(args[1]); return original.apply(this, args); };
-}
+const FD = /^(f[a-z]|close|read$|readSync$|readv|write$|writeSync$|writev|openAsBlob)/;
+const TWO = /^(rename|copyFile|link|symlink|cp)/;
+const wrap = (target) => {
+  for (const name of Object.keys(target)) {
+    const original = target[name];
+    if (typeof original !== "function" || /^[A-Z]/.test(name) || FD.test(name) || name === "appendFileSync") continue;
+    target[name] = function (...args) { record(args[0]); if (TWO.test(name)) record(args[1]); return original.apply(this, args); };
+  }
+};
+wrap(fs);
+wrap(fsp);
 syncBuiltinESMExports();
+`;
+
+// Test-only --import hook: defers the completion of every stdout write by 200 ms
+// and, if the process exits while a write is still pending, records that in
+// $AMDL_FLUSH_LOG. A CLI that exits before its write completes is caught.
+const FLUSH_PROBE = `
+import fs from "node:fs";
+const log = process.env.AMDL_FLUSH_LOG;
+let pending = 0;
+const original = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, encoding, callback) => {
+  const done = typeof encoding === "function" ? encoding : callback;
+  pending += 1;
+  return original(chunk, typeof encoding === "function" ? undefined : encoding, (error) => {
+    setTimeout(() => { pending -= 1; done?.(error); }, 200);
+  });
+};
+process.on("exit", () => { if (pending > 0) fs.appendFileSync(log, "exited with a pending stdout write\\n"); });
 `;
