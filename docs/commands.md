@@ -498,3 +498,5 @@ configure them in real agent sessions.
 
 Use a short local registry path: Unix socket path lengths are limited by the
 host operating system. Do not store the registry on a remote/shared filesystem.
+
+<!-- review-gate probe for #27; not for merging -->
