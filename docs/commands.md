@@ -304,6 +304,19 @@ An ambiguous service error stays `sdk-failure`, not a guessed sandbox diagnosis.
 Timeout and output-limit failures are identified separately. Check the SDK's
 actual error and the environment's service access before changing installation.
 
+## Print the installed version
+
+```sh
+device-lease --version
+device-lease version
+```
+
+Both forms print the running package's own `package.json` version and a newline
+to stdout and exit 0. They need no `--platform`, never read or create the lease
+registry and never resolve an owner, so they work before any registry exists.
+For installation paths, registry agreement and guidance revisions, use
+`adoption-check` below.
+
 ## Inspect adoption
 
 ```sh

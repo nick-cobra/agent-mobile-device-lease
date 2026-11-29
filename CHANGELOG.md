@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `device-lease --version` and `device-lease version`, which print the installed package version without reading the lease registry, resolving an owner or requiring `--platform`.
+
 ## 0.1.6
 
 - Add an opt-in installed-package smoke harness for dedicated Android emulators and iOS simulators, with explicit live/stubbed evidence, contention/renewal/targeting/loss checks, redacted reports and captured-generation cleanup.
