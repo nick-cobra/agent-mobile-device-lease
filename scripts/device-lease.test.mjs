@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 
 import {
@@ -2117,3 +2117,150 @@ for (const platform of ["android", "ios"]) {
     });
   }
 }
+
+describe("device-lease --version (#25)", () => {
+  const packageVersion = JSON.parse(
+    readFileSync(path.resolve(path.dirname(scriptPath), "..", "package.json"), "utf8"),
+  ).version;
+  const FORMS = [["--version"], ["version"]];
+
+  function runCli(args, env = {}, { unset = [] } = {}) {
+    return new Promise((resolvePromise) => {
+      const childEnv = { ...process.env, ...env };
+      for (const key of unset) delete childEnv[key];
+      const child = spawn(process.execPath, [scriptPath, ...args], {
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+    });
+  }
+
+  async function withTemp(run) {
+    const dir = await mkdtemp(path.join(tmpdir(), "mobile-version-"));
+    try {
+      return await run(dir);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  function assertVersion(result) {
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, `${packageVersion}\n`);
+    assert.equal(result.stderr, "");
+  }
+
+  it("prints the package version for both forms without --platform (AC 1)", async () => {
+    for (const form of FORMS) assertVersion(await runCli(form, {}, { unset: ["MOBILE_DEVICE_PLATFORM"] }));
+  });
+
+  it("leaves a missing lease registry absent (AC 2)", async () => {
+    await withTemp(async (dir) => {
+      const registry = path.join(dir, "no-such-registry");
+      for (const form of FORMS) {
+        assertVersion(await runCli(form, { MOBILE_DEVICE_LEASE_DIR: registry }));
+        assert.equal(existsSync(registry), false, `${form[0]} created the registry`);
+      }
+    });
+  });
+
+  it("works with an unreadable, unwritable lease registry (AC 2)", async () => {
+    await withTemp(async (dir) => {
+      const registry = path.join(dir, "locked-registry");
+      await mkdir(registry, { mode: 0o000 });
+      try {
+        for (const form of FORMS) assertVersion(await runCli(form, { MOBILE_DEVICE_LEASE_DIR: registry }));
+      } finally {
+        await chmod(registry, 0o700);
+      }
+    });
+  });
+
+  it("never resolves an owner: a stub git on PATH is never run (AC 2)", async () => {
+    await withTemp(async (dir) => {
+      const bin = path.join(dir, "bin");
+      const marker = path.join(dir, "git-ran");
+      await mkdir(bin);
+      await writeFile(path.join(bin, "git"), `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { mode: 0o755 });
+      for (const form of FORMS) {
+        assertVersion(
+          await runCli(form, { PATH: `${bin}:${process.env.PATH}` }, { unset: ["MOBILE_DEVICE_OWNER"] }),
+        );
+        assert.equal(existsSync(marker), false, `${form[0]} resolved an owner through git`);
+      }
+    });
+  });
+
+  it("never touches the registry, existence checks included, under an fs probe (AC 2)", async () => {
+    await withTemp(async (dir) => {
+      const registry = path.join(dir, "probed-registry");
+      const log = path.join(dir, "fs-paths.log");
+      const hook = path.join(dir, "fs-probe.mjs");
+      await writeFile(hook, FS_PROBE);
+      const env = {
+        MOBILE_DEVICE_LEASE_DIR: registry,
+        AMDL_FS_LOG: log,
+        NODE_OPTIONS: `--import ${pathToFileURL(hook).href}`,
+      };
+      const touched = async () =>
+        existsSync(log)
+          ? (await readFile(log, "utf8")).split("\n").filter((line) => line === registry || line.startsWith(`${registry}${path.sep}`))
+          : [];
+      for (const form of FORMS) {
+        assertVersion(await runCli(form, env));
+        assert.deepEqual(await touched(), [], `${form[0]} touched the registry`);
+      }
+      // Control: a registry-reading command under the same probe logs the registry,
+      // so the probe really observes such access.
+      await runCli(["list", "--platform", "android", "--json"], env);
+      assert.notDeepEqual(await touched(), [], "the fs probe did not observe the list command");
+    });
+  });
+
+  it("lists --version in the usage text (AC 3)", async () => {
+    const result = await runCli(["no-such-command"]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /--version/);
+  });
+});
+
+// Test-only --import hook: wraps node:fs path functions and appends every path
+// argument to $AMDL_FS_LOG, so a test can see any attempted registry access.
+const FS_PROBE = `
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { fileURLToPath } from "node:url";
+const append = fs.appendFileSync.bind(fs);
+const logFile = process.env.AMDL_FS_LOG;
+let recording = false;
+const record = (value) => {
+  if (!logFile || recording) return;
+  const p = value instanceof URL ? fileURLToPath(value) : typeof value === "string" ? value : null;
+  if (!p) return;
+  recording = true;
+  try { append(logFile, p + "\\n"); } finally { recording = false; }
+};
+const SYNC = ["existsSync", "statSync", "lstatSync", "accessSync", "readdirSync", "readFileSync", "mkdirSync", "writeFileSync", "openSync", "rmSync", "renameSync", "mkdtempSync", "opendirSync", "realpathSync"];
+const ASYNC = ["exists", "stat", "lstat", "access", "readdir", "readFile", "mkdir", "writeFile", "open", "rm", "rename", "mkdtemp", "opendir", "realpath"];
+for (const name of [...SYNC, ...ASYNC]) {
+  const original = fs[name];
+  if (typeof original !== "function") continue;
+  fs[name] = function (...args) { record(args[0]); if (name.startsWith("rename")) record(args[1]); return original.apply(this, args); };
+}
+for (const name of ["stat", "lstat", "access", "readdir", "readFile", "mkdir", "writeFile", "open", "rm", "rename", "mkdtemp", "opendir", "realpath"]) {
+  const original = fsp[name];
+  if (typeof original !== "function") continue;
+  fsp[name] = function (...args) { record(args[0]); if (name === "rename") record(args[1]); return original.apply(this, args); };
+}
+syncBuiltinESMExports();
+`;

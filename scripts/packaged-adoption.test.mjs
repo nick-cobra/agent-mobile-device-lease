@@ -29,6 +29,19 @@ test("offline personal and project installations coordinate through the same reg
     const personalCli = join(personalPrefix, "bin/device-lease");
     const projectCli = join(projectApp, "node_modules/.bin/device-lease");
     const expectedVersion = JSON.parse(await readFile(join(source, "package.json"), "utf8")).version;
+    // #25: both version forms report the installed package's own version, even
+    // when run from a caller whose package.json carries a different version.
+    const caller = join(root, "caller");
+    await mkdir(caller);
+    await writeFile(join(caller, "package.json"), JSON.stringify({ name: "caller", version: "9.9.9-caller" }));
+    for (const installedCli of [personalCli, projectCli]) {
+      for (const form of [["--version"], ["version"]]) {
+        const printed = invoke(installedCli, form, caller);
+        assert.equal(printed.status, 0, printed.stderr);
+        assert.equal(printed.stdout, `${expectedVersion}\n`, `${installedCli} ${form[0]}`);
+        assert.equal(printed.stderr, "");
+      }
+    }
     for (const [installedCli, app, packageRoot, scope] of [
       [personalCli, personalApp, join(personalPrefix, "lib/node_modules/agent-mobile-device-lease"), "personal"],
       [projectCli, projectApp, join(projectApp, "node_modules/agent-mobile-device-lease"), "project"],
