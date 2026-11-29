@@ -2257,6 +2257,10 @@ describe("device-lease --version (#25)", () => {
         `require("node:fs").glob("*", { cwd: ${JSON.stringify(registry)} }, () => {})`,
         `(async () => { for await (const _ of require("node:fs/promises").glob("*", { cwd: ${JSON.stringify(registry)} })); })().catch(() => {})`,
         `new (require("node:fs").ReadStream)(${JSON.stringify(registry)}).on("error", () => {})`,
+        `require("node:fs").globSync([${JSON.stringify(path.join(registry, "*"))}])`,
+        `require("node:fs").globSync("*", Object.create({ cwd: ${JSON.stringify(registry)} }))`,
+        `require("node:fs").globSync("*", { get cwd() { return ${JSON.stringify(registry)}; } })`,
+        `require("node:fs").existsSync(Object.assign(Buffer.from(${JSON.stringify(registry)}), { toString: () => "/elsewhere" }))`,
       ]) {
         await rm(log, { force: true });
         const code = await new Promise((resolvePromise) =>
@@ -2281,8 +2285,10 @@ describe("device-lease --version (#25)", () => {
             const SKIP = new Set(["length", "name", "prototype", "arguments", "caller"]);
             const scan = (label, target) => { for (const key of Reflect.ownKeys(target)) {
               const own = Object.getOwnPropertyDescriptor(target, key);
-              if (!own || !("value" in own) || typeof own.value !== "function") continue;
-              const fn = own.value, name = label + String(key);
+              if (!own) continue;
+              let fn; try { fn = "value" in own ? own.value : own.get ? target[key] : undefined; } catch { continue; }
+              if (typeof fn !== "function") continue;
+              const name = label + String(key);
               if (!fn[P]) missed.push(name);
               for (const inner of Reflect.ownKeys(fn)) { if (SKIP.has(inner)) continue;
                 let v; try { v = fn[inner]; } catch { continue; }
@@ -2290,6 +2296,7 @@ describe("device-lease --version (#25)", () => {
             scan("fs.", require("node:fs")); scan("fs/promises.", require("node:fs/promises"));
             const fs = require("node:fs");
             if (typeof fs.realpathSync.native !== "function") missed.push("realpathSync.native absent");
+            for (const name of ["ReadStream", "WriteStream", "FileReadStream", "FileWriteStream"]) if (!fs[name]?.[P]) missed.push("fs." + name + " (accessor) unwrapped");
             if (typeof fs.exists[require("node:util").promisify.custom] !== "function") missed.push("exists promisify.custom absent");
             process.stdout.write(JSON.stringify(missed));`,
           ],
@@ -2317,6 +2324,45 @@ describe("device-lease --version (#25)", () => {
         child.on("close", () => resolvePromise(out));
       });
       assert.deepEqual(JSON.parse(existsResults), [true, false], "promisify(fs.exists) changed under the probe");
+      // Behaviour: wrappers keep each function's kind and each class's identity.
+      const shape = await new Promise((resolvePromise) => {
+        let out = "";
+        const child = spawn(
+          process.execPath,
+          [
+            "-e",
+            `const fs = require("node:fs"), fsp = require("node:fs/promises"), { types } = require("node:util");
+            (async () => {
+              const globbed = [];
+              for await (const entry of fsp.glob("*.mjs", { cwd: ${JSON.stringify(dir)} })) globbed.push(entry);
+              const stream = fs.createReadStream(${JSON.stringify(hook)});
+              const result = {
+                promiseGlob: globbed,
+                syncGlob: fs.globSync("*.mjs", { cwd: ${JSON.stringify(dir)} }),
+                privateCwdGlob: fs.globSync("*.mjs", new (class { #cwd = ${JSON.stringify(dir)}; get cwd() { return this.#cwd; } })()),
+                indexedPatternGlob: fs.globSync(Object.assign(["*.mjs"], { [Symbol.iterator]() { throw new Error("iterated"); } }), { cwd: ${JSON.stringify(dir)} }),
+                readFileIsAsync: types.isAsyncFunction(fsp.readFile),
+                streamIsReadStream: stream instanceof fs.ReadStream,
+                streamConstructor: stream.constructor === fs.ReadStream,
+              };
+              stream.destroy();
+              process.stdout.write(JSON.stringify(result));
+            })().catch((error) => process.stdout.write(JSON.stringify(String(error))));`,
+          ],
+          { cwd: dir, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "inherit"] },
+        );
+        child.stdout.on("data", (chunk) => (out += chunk));
+        child.on("close", () => resolvePromise(out));
+      });
+      assert.deepEqual(JSON.parse(shape), {
+        promiseGlob: ["fs-probe.mjs"],
+        syncGlob: ["fs-probe.mjs"],
+        privateCwdGlob: ["fs-probe.mjs"],
+        indexedPatternGlob: ["fs-probe.mjs"],
+        readFileIsAsync: true,
+        streamIsReadStream: true,
+        streamConstructor: true,
+      }, "the fs probe changed fs behaviour");
       // A "file:" string is a literal relative path, logged where Node resolves it.
       await rm(log, { force: true });
       await new Promise((resolvePromise) =>
@@ -2337,18 +2383,15 @@ describe("device-lease --version (#25)", () => {
     await withTemp(async (dir) => {
       const registry = path.join(dir, "permission-registry");
       await mkdir(path.join(registry, "android"), { recursive: true });
-      const hook = path.join(dir, "permission-probe.mjs");
-      await writeFile(hook, PERMISSION_PROBE);
-      // Reads are allowed only inside the package (and of the probe hook); nothing
-      // may be written. Node's filesystem layer then denies any registry access.
+      // The package directory is the only read grant (the probe loads from a data
+      // URL, not a file) and nothing may be written. Node's filesystem layer then
+      // denies any registry access by path.
       const packageRoot = await realpath(path.dirname(path.dirname(scriptPath)));
-      const hookPath = await realpath(hook);
       const nodeArgs = [
         "--permission",
         `--allow-fs-read=${packageRoot}`,
-        `--allow-fs-read=${hookPath}`,
         "--import",
-        pathToFileURL(hookPath).href,
+        `data:text/javascript;base64,${Buffer.from(PERMISSION_PROBE).toString("base64")}`,
       ];
       const env = { MOBILE_DEVICE_LEASE_DIR: registry };
       const registries = [registry, path.join(await realpath(dir), path.basename(registry))];
@@ -2357,25 +2400,41 @@ describe("device-lease --version (#25)", () => {
           .split("\n")
           .filter((line) => line.startsWith("PERMISSION-DENIED "))
           .some((line) => registries.some((root) => line.endsWith(` ${root}`) || line.includes(` ${root}${path.sep}`)));
-      // Both forms print the version with empty stderr, so no access was denied.
-      for (const form of FORMS) assertVersion(await runCli(form, env, { nodeArgs }));
+      // Both forms print the version with empty stderr. That rules out an uncaught
+      // denial everywhere; it rules out a caught one only where Node publishes
+      // denials on its diagnostics channel, which the Node 24 control below verifies.
+      // An inherited NODE_OPTIONS could widen the grants, so the children drop it.
+      const unset = ["NODE_OPTIONS"];
+      for (const form of FORMS) assertVersion(await runCli(form, env, { nodeArgs, unset }));
       // Control: a registry-reading command under the same flags is denied.
-      const listed = await runCli(["list", "--platform", "android", "--json"], env, { nodeArgs });
+      const listed = await runCli(["list", "--platform", "android", "--json"], env, { nodeArgs, unset });
       assert.notEqual(listed.code, 0, "list was not denied under the permission model");
       assert.match(listed.stderr, /Access to this API has been restricted|ERR_ACCESS_DENIED/);
       // Where Node publishes denials on its diagnostics channel, the probe reports
       // every denied access, caught or not: a swallowed registry read still shows.
+      // The same child also reports the effective grants: no registry read or write.
+      const childEnv = { ...process.env, ...env };
+      delete childEnv.NODE_OPTIONS;
       const swallowed = await new Promise((resolvePromise) => {
         let stderr = "";
+        let stdout = "";
         const child = spawn(
           process.execPath,
-          [...nodeArgs, "-e", `try { require("node:fs").readdirSync(${JSON.stringify(registry)}) } catch {}`],
-          { env: { ...process.env, ...env }, stdio: ["ignore", "ignore", "pipe"] },
+          [
+            ...nodeArgs,
+            "-e",
+            `const r = ${JSON.stringify(registry)};
+            process.stdout.write(JSON.stringify([process.permission.has("fs.read", r), process.permission.has("fs.write", r), process.permission.has("fs.write")]));
+            try { require("node:fs").readdirSync(r) } catch {}`,
+          ],
+          { env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
         );
+        child.stdout.on("data", (chunk) => (stdout += chunk));
         child.stderr.on("data", (chunk) => (stderr += chunk));
-        child.on("close", (code) => resolvePromise({ code, stderr }));
+        child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
       });
       assert.equal(swallowed.code, 0, swallowed.stderr);
+      assert.deepEqual(JSON.parse(swallowed.stdout), [false, false, false], "the permission run granted registry or write access");
       const major = Number(process.versions.node.split(".")[0]);
       if (major >= 24) {
         assert.ok(deniedRegistry(swallowed.stderr), `the permission probe missed a caught denial: ${swallowed.stderr}`);
@@ -2445,13 +2504,14 @@ describe("device-lease --version (#25)", () => {
 // function-valued one the same way (realpath.native, exists[promisify.custom],
 // ...). Each call or construction appends its path argument, resolved against
 // the working directory, to $AMDL_FS_LOG, plus the second path of the two-path
-// functions (rename, copy, link, symlink, cp) and the cwd of any options object
-// (glob, globSync and the promise glob take their directory that way). Strings
+// functions (rename, copy, link, symlink, cp), each pattern of a glob pattern
+// array, and glob's options.cwd whenever Node reads it. Strings
 // and Buffers are literal filesystem paths (a "file:" string is a relative path,
-// as Node treats it); URL objects are converted; file descriptors and handles
-// are not paths and are not logged, so a handle can only be reached through a
-// call whose path was logged. A control test lists any function the hook left
-// unwrapped and requires that list to be empty.
+// as Node treats it); URL objects are converted. File descriptors and handles
+// are not paths and are not logged: an operation on a descriptor opened before
+// the hook ran, or inherited from a parent, is outside this probe's coverage.
+// A control test lists any function the hook left unwrapped (data and accessor
+// exports alike) and requires that list to be empty.
 const FS_PROBE = `
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -2459,7 +2519,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { types } from "node:util";
-const { isAsyncFunction } = types;
+const { isAsyncFunction, isGeneratorFunction } = types;
 const append = fs.appendFileSync.bind(fs);
 const logFile = process.env.AMDL_FS_LOG;
 let recording = false;
@@ -2468,34 +2528,65 @@ const record = (value) => {
   if (!logFile || recording) return;
   recording = true;
   try {
-    const raw = value instanceof URL ? (value.protocol === "file:" ? fileURLToPath(value) : null)
-      : Buffer.isBuffer(value) ? value.toString() : typeof value === "string" ? value : null;
+    // A Buffer is decoded from its bytes (as Node does), not through an
+    // overridable toString; fileURLToPath refuses a non-file URL (caught).
+    const raw = value instanceof URL ? fileURLToPath(value)
+      : Buffer.isBuffer(value) ? Buffer.prototype.toString.call(value, "utf8") : typeof value === "string" ? value : null;
     if (raw) append(logFile, resolve(process.cwd(), raw) + "\\n");
   } catch {} finally { recording = false; }
 };
 const TWO = /^(rename|copyFile|link|symlink|cp)/;
 const PROBE = Symbol.for("amdl.fsProbe");
+// Returns the arguments to pass on: a glob call gets its options object behind
+// a Proxy that records cwd at the moment Node reads it (own, inherited or
+// getter-backed), so no getter runs earlier or more often than Node runs it.
 const recordArgs = (name, args) => {
-  record(args[0]);
+  if (!/^glob/.test(name)) record(args[0]);
   if (TWO.test(name)) record(args[1]);
-  // glob takes its directory as options.cwd; read only a plain data property,
-  // so no getter runs earlier than Node would run it.
-  if (/^glob/.test(name)) {
-    try {
-      const cwd = args[1] && typeof args[1] === "object" ? Object.getOwnPropertyDescriptor(args[1], "cwd") : undefined;
-      if (cwd && "value" in cwd) record(cwd.value);
-    } catch {}
-  }
+  if (!/^glob/.test(name)) return args;
+  // Patterns and options are observed when Node reads them, through Proxies
+  // whose getters run with the original object as this, so nothing is read
+  // earlier, more often or differently than Node reads it.
+  const patterns = Array.isArray(args[0])
+    ? new Proxy(args[0], {
+        get(target, key) {
+          const value = Reflect.get(target, key);
+          if (typeof key === "string" && /^(0|[1-9][0-9]*)$/.test(key)) record(value);
+          return value;
+        },
+      })
+    : (record(args[0]), args[0]);
+  const options = args[1];
+  const observed = options && typeof options === "object"
+    ? new Proxy(options, {
+        get(target, key) {
+          const value = Reflect.get(target, key);
+          if (key === "cwd") record(value);
+          return value;
+        },
+      })
+    : options;
+  // Same argument count as the caller passed.
+  const passed = args.slice();
+  passed[0] = patterns;
+  if (args.length > 1) passed[1] = observed;
+  return passed;
 };
 const wrapped = new WeakMap();
 const instrument = (name, original) => {
   if (wrapped.has(original)) return wrapped.get(original);
-  // An async original gets an async wrapper, so util.types.isAsyncFunction holds.
-  const wrapper = isAsyncFunction(original)
-    ? async function (...args) { recordArgs(name, args); return Reflect.apply(original, this, args); }
+  // The wrapper keeps the original's kind (async generator, generator, async or
+  // plain), so util.types checks and iteration behave as before. A generator
+  // records its arguments when iteration starts, as the original reads them then.
+  const wrapper = isGeneratorFunction(original) && isAsyncFunction(original)
+    ? async function* (...args) { return yield* Reflect.apply(original, this, recordArgs(name, args)); }
+    : isGeneratorFunction(original)
+    ? function* (...args) { return yield* Reflect.apply(original, this, recordArgs(name, args)); }
+    : isAsyncFunction(original)
+    ? async function (...args) { return Reflect.apply(original, this, recordArgs(name, args)); }
     : function (...args) {
-        recordArgs(name, args);
-        return new.target ? Reflect.construct(original, args, new.target) : Reflect.apply(original, this, args);
+        const passed = recordArgs(name, args);
+        return new.target ? Reflect.construct(original, passed, new.target) : Reflect.apply(original, this, passed);
       };
   wrapped.set(original, wrapper);
   Object.setPrototypeOf(wrapper, Object.getPrototypeOf(original));
@@ -2513,11 +2604,25 @@ const instrument = (name, original) => {
   }
   return wrapper;
 };
+// Data exports are replaced; accessor exports (fs.ReadStream, fs.WriteStream,
+// ...) keep their getter and setter, and the getter returns the instrumented
+// value of whatever the original getter returns.
 const wrap = (target) => {
   for (const key of Reflect.ownKeys(target)) {
     const own = Reflect.getOwnPropertyDescriptor(target, key);
-    if (!own || !("value" in own) || typeof own.value !== "function" || !own.writable) continue;
-    target[key] = instrument(String(key), own.value);
+    if (!own) continue;
+    if ("value" in own) {
+      if (typeof own.value === "function" && own.writable) target[key] = instrument(String(key), own.value);
+    } else if (own.get && own.configurable) {
+      const get = own.get;
+      Object.defineProperty(target, key, {
+        ...own,
+        get() {
+          const value = Reflect.apply(get, this, []);
+          return typeof value === "function" ? instrument(String(key), value) : value;
+        },
+      });
+    }
   }
 };
 wrap(fs);
