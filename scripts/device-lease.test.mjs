@@ -2124,11 +2124,12 @@ describe("device-lease --version (#25)", () => {
   ).version;
   const FORMS = [["--version"], ["version"]];
 
-  function runCli(args, env = {}, { unset = [], nodeArgs = [] } = {}) {
+  function runCli(args, env = {}, { unset = [], nodeArgs = [], cwd } = {}) {
     return new Promise((resolvePromise) => {
       const childEnv = { ...process.env, ...env };
       for (const key of unset) delete childEnv[key];
       const child = spawn(process.execPath, [...nodeArgs, scriptPath, ...args], {
+        ...(cwd ? { cwd } : {}),
         env: childEnv,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -2197,18 +2198,21 @@ describe("device-lease --version (#25)", () => {
       await writeFile(path.join(bin, "git"), '#!/bin/sh\n: > "$AMDL_GIT_MARKER"\nexit 1\n', {
         mode: 0o755,
       });
-      const stubEnv = { PATH: `${bin}:${process.env.PATH}`, AMDL_GIT_MARKER: marker };
+      // The stub directory is a relative PATH entry and the children run from the
+      // fixture directory, so a colon in the temporary path cannot split it.
+      const stubEnv = { PATH: `bin:${process.env.PATH}`, AMDL_GIT_MARKER: marker };
       // Positive control: the stub, run as git from that PATH, writes the marker.
       await new Promise((resolvePromise) =>
-        spawn("git", ["rev-parse"], { env: { ...process.env, ...stubEnv }, stdio: "ignore" }).on(
-          "close",
-          resolvePromise,
-        ),
+        spawn("git", ["rev-parse"], {
+          cwd: dir,
+          env: { ...process.env, ...stubEnv },
+          stdio: "ignore",
+        }).on("close", resolvePromise),
       );
       assert.equal(existsSync(marker), true, "the stub git did not write its marker");
       await rm(marker);
       for (const form of FORMS) {
-        assertVersion(await runCli(form, stubEnv, { unset: ["MOBILE_DEVICE_OWNER"] }));
+        assertVersion(await runCli(form, stubEnv, { unset: ["MOBILE_DEVICE_OWNER"], cwd: dir }));
         assert.equal(existsSync(marker), false, `${form[0]} resolved an owner through git`);
       }
     });
@@ -2217,14 +2221,21 @@ describe("device-lease --version (#25)", () => {
   it("needs no registry access under Node's permission model (AC 2)", async () => {
     const packageRoot = await realpath(path.dirname(path.dirname(scriptPath)));
     const inside = (child, root) => child === root || child.startsWith(`${root}${path.sep}`);
-    // The fixture must sit outside the package's read grant: if TMPDIR is inside
-    // the package, use the package's parent directory instead.
-    const base = inside(await realpath(tmpdir()), packageRoot)
-      ? path.dirname(packageRoot)
-      : tmpdir();
-    const dir = await realpath(await mkdtemp(path.join(base, "mobile-permission-")));
+    // The fixture must sit outside the package's read grant: the first writable
+    // candidate outside the package wins (TMPDIR, the system temp directories,
+    // then the package's parent).
+    let dir;
+    for (const candidate of [tmpdir(), "/tmp", "/var/tmp", path.dirname(packageRoot)]) {
+      try {
+        if (inside(await realpath(candidate), packageRoot)) continue;
+        dir = await realpath(await mkdtemp(path.join(candidate, "mobile-permission-")));
+        break;
+      } catch {}
+    }
+    assert.ok(dir, "no writable temporary directory outside the package");
     try {
-      const registry = path.join(dir, "permission-registry");
+      // A newline in the registry path checks that denial records keep path boundaries.
+      const registry = path.join(dir, "permission\nregistry");
       await mkdir(path.join(registry, "android"), { recursive: true });
       assert.equal(
         inside(await realpath(registry), packageRoot),
@@ -2233,7 +2244,9 @@ describe("device-lease --version (#25)", () => {
       );
       // The package directory is the only read grant (the probe loads from a data
       // URL, not a file) and nothing may be written. Node's filesystem layer then
-      // denies any registry access by path.
+      // denies access to this fixture by its direct paths. Node follows symbolic
+      // links, so a link inside the package pointing at the registry is outside
+      // what this test proves; the package ships none.
       const nodeArgs = [
         "--permission",
         `--allow-fs-read=${packageRoot}`,
@@ -2242,14 +2255,15 @@ describe("device-lease --version (#25)", () => {
       ];
       const env = { MOBILE_DEVICE_LEASE_DIR: registry };
       const registries = [registry, path.join(await realpath(dir), path.basename(registry))];
+      // Each denial record is one JSON object per line, so a resource path keeps
+      // its boundaries even when it contains a newline.
       const deniedRegistry = (stderr) =>
         stderr
           .split("\n")
           .filter((line) => line.startsWith("PERMISSION-DENIED "))
-          .some((line) =>
-            registries.some(
-              (root) => line.endsWith(` ${root}`) || line.includes(` ${root}${path.sep}`),
-            ),
+          .map((line) => JSON.parse(line.slice("PERMISSION-DENIED ".length)).resource)
+          .some((resource) =>
+            registries.some((root) => resource === root || resource.startsWith(`${root}${path.sep}`)),
           );
       // Both forms print the version with empty stderr. That rules out an uncaught
       // denial everywhere; it rules out a caught one only where Node publishes
@@ -2375,12 +2389,13 @@ describe("device-lease --version (#25)", () => {
 
 // Test-only --import hook for permission-model runs: Node publishes each denied
 // filesystem access on the "node:permission-model:fs" diagnostics channel (Node
-// 24; Node 22 does not), and the hook writes one "PERMISSION-DENIED <permission>
-// <resource>" line to stderr per denial, whether or not the caller catches it.
+// 24; Node 22 does not), and the hook writes one line to stderr per denial,
+// "PERMISSION-DENIED " followed by a JSON {permission, resource} record, whether
+// or not the caller catches it.
 const PERMISSION_PROBE = `
 import dc from "node:diagnostics_channel";
 dc.subscribe("node:permission-model:fs", (message) => {
-  process.stderr.write("PERMISSION-DENIED " + message.permission + " " + message.resource + "\\n");
+  process.stderr.write("PERMISSION-DENIED " + JSON.stringify({ permission: message.permission, resource: message.resource }) + "\\n");
 });
 `;
 
