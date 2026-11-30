@@ -2478,7 +2478,8 @@ process.on("uncaughtException", (error) => {
 `;
 
 // Test-only --import hook (#29): holds the process before the main module runs
-// until a line arrives on stdin, then releases stdin.
+// until a line arrives on stdin, then releases stdin. The closed-pipe tests use
+// it so the parent can close a reader before the CLI writes anything.
 const STDIN_GATE = `
 await new Promise((release) => process.stdin.once("data", release));
 process.stdin.destroy();
