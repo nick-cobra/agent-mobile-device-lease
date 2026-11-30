@@ -71,12 +71,15 @@ if (process.argv[2] === "--version" || process.argv[2] === "version") {
     process.stdout.write(`${manifest.version}\n`, resolveWrite);
   });
   if (written) {
-    await new Promise((resolveReport) =>
+    // The diagnostic write may fail too (for example a closed stderr pipe); either
+    // way the exit status stays 1.
+    await new Promise((resolveReport) => {
+      process.stderr.once("error", resolveReport);
       process.stderr.write(
         `device-lease: could not write the version: ${written.message ?? written}\n`,
         resolveReport,
-      ),
-    );
+      );
+    });
     process.exit(1);
   }
   process.exit(0);

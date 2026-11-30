@@ -2326,31 +2326,55 @@ describe("device-lease --version (#25)", () => {
   });
 
   // #29 AC 1: a failed version write is reported, never a silent success or a stack trace.
-  const assertWriteFailure = (result, form) => {
+  const assertWriteFailure = (result, form, line) => {
     assert.equal(result.code, 1, `${form[0]}: ${result.stderr}`);
-    assert.match(
-      result.stderr,
-      /^device-lease: could not write the version: .*EPIPE.*\n$/,
-      `${form[0]}: ${result.stderr}`,
-    );
+    if (typeof line === "string") assert.equal(result.stderr, line, form[0]);
+    else assert.match(result.stderr, line, `${form[0]}: ${result.stderr}`);
     assert.doesNotMatch(result.stderr, /^\s+at /m, `${form[0]} printed a stack trace`);
   };
 
   it("reports a closed stdout pipe instead of a stack trace (#29 AC 1)", async () => {
+    // A gate hook holds the child before the CLI runs until the parent has closed
+    // the stdout reader, so the version write always meets a closed pipe.
+    const gate = `data:text/javascript,${encodeURIComponent(STDIN_GATE)}`;
     for (const form of FORMS) {
       const result = await new Promise((resolvePromise) => {
-        const child = spawn(process.execPath, [scriptPath, ...form], {
+        const child = spawn(process.execPath, ["--import", gate, scriptPath, ...form], {
           env: process.env,
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: ["pipe", "pipe", "pipe"],
         });
-        // Close the reading end before the child writes, so its stdout emits EPIPE.
         child.stdout.destroy();
         let stderr = "";
         child.stderr.on("data", (chunk) => (stderr += chunk));
         child.on("close", (code) => resolvePromise({ code, stderr }));
+        child.stdin.end("go\n");
       });
-      assertWriteFailure(result, form);
+      // The message text is the platform's; the code is EPIPE.
+      assertWriteFailure(result, form, /^device-lease: could not write the version: .*EPIPE.*\n$/);
     }
+  });
+
+  it("handles a closed stderr while reporting, still exiting 1 (#29 AC 1)", async () => {
+    await withTemp(async (dir) => {
+      const marker = path.resolve(dir, "uncaught");
+      const gate = `data:text/javascript,${encodeURIComponent(STDIN_GATE)}`;
+      const recorder = `data:text/javascript,${encodeURIComponent(UNCAUGHT_RECORDER)}`;
+      for (const form of FORMS) {
+        const code = await new Promise((resolvePromise) => {
+          const child = spawn(
+            process.execPath,
+            ["--import", recorder, "--import", gate, scriptPath, ...form],
+            { env: { ...process.env, AMDL_UNCAUGHT: marker }, stdio: ["pipe", "pipe", "pipe"] },
+          );
+          child.stdout.destroy();
+          child.stderr.destroy();
+          child.on("close", resolvePromise);
+          child.stdin.end("go\n");
+        });
+        assert.equal(existsSync(marker), false, `${form[0]} let a stream error go unhandled`);
+        assert.equal(code, 1, `${form[0]} did not exit 1 with both stdout and stderr closed`);
+      }
+    });
   });
 
   it("reports a write callback error even without a stream error (#29 AC 1)", async () => {
@@ -2361,6 +2385,7 @@ describe("device-lease --version (#25)", () => {
         assertWriteFailure(
           await runCli(form, { NODE_OPTIONS: `--import ${pathToFileURL(hook).href}` }),
           form,
+          "device-lease: could not write the version: probe write failure (EPIPE)\n",
         );
       }
     });
@@ -2442,12 +2467,29 @@ dc.subscribe("node:permission-model:fs", (message) => {
 });
 `;
 
+// Test-only --import hook (#29): records any uncaught exception (such as an
+// unhandled stream error) in $AMDL_UNCAUGHT, then exits 1 as Node would.
+const UNCAUGHT_RECORDER = `
+import { writeFileSync } from "node:fs";
+process.on("uncaughtException", (error) => {
+  writeFileSync(process.env.AMDL_UNCAUGHT, String(error?.stack ?? error));
+  process.exit(1);
+});
+`;
+
+// Test-only --import hook (#29): holds the process before the main module runs
+// until a line arrives on stdin, then releases stdin.
+const STDIN_GATE = `
+await new Promise((release) => process.stdin.once("data", release));
+process.stdin.destroy();
+`;
+
 // Test-only --import hook (#29): every stdout write reports an EPIPE error to its
 // callback without writing and without emitting a stream error.
 const WRITE_ERROR_PROBE = `
 process.stdout.write = (chunk, encoding, callback) => {
   const done = typeof encoding === "function" ? encoding : callback;
-  const error = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+  const error = Object.assign(new Error("probe write failure (EPIPE)"), { code: "EPIPE" });
   process.nextTick(() => done?.(error));
   return false;
 };
