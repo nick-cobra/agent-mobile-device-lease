@@ -56,6 +56,18 @@ import {
   readLeases as storeReadLeases,
 } from "./lib/device-lease-store.mjs";
 
+// `device-lease --version` / `device-lease version` print this package's own
+// version and exit before any flag parsing, lease-registry access or owner
+// resolution, so they work with no registry and no --platform (#25).
+// Only the command position counts, so `exec ... -- tool --version` still reaches
+// the delegated tool. The write is awaited before exiting so a slow reader still
+// receives the whole line.
+if (process.argv[2] === "--version" || process.argv[2] === "version") {
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  await new Promise((resolveWrite) => process.stdout.write(`${manifest.version}\n`, resolveWrite));
+  process.exit(0);
+}
+
 const separatorIndex = process.argv.indexOf("--");
 const leaseArgs = separatorIndex === -1 ? process.argv : process.argv.slice(0, separatorIndex);
 const { argValue, hasArg } = makeArgReader(leaseArgs);
@@ -1239,6 +1251,7 @@ try {
       fail(
         "Usage: device-lease <acquire|release|exec|renew|keep-alive|recover|list|doctor|adoption-check> " +
           "[--platform android|ios]\n" +
+          "       device-lease --version | version   print the installed package version\n" +
           "  acquire  claim a device for this worktree and print shell exports\n" +
           "  release  drop this worktree's lease(s)\n" +
           "  exec     run a command with this worktree's lease in its environment\n" +

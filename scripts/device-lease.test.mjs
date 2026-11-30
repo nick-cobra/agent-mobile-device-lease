@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, it } from "node:test";
 
 import {
@@ -2117,3 +2117,302 @@ for (const platform of ["android", "ios"]) {
     });
   }
 }
+
+describe("device-lease --version (#25)", () => {
+  const packageVersion = JSON.parse(
+    readFileSync(path.resolve(path.dirname(scriptPath), "..", "package.json"), "utf8"),
+  ).version;
+  const FORMS = [["--version"], ["version"]];
+
+  function runCli(args, env = {}, { unset = [], nodeArgs = [], cwd } = {}) {
+    return new Promise((resolvePromise) => {
+      const childEnv = { ...process.env, ...env };
+      for (const key of unset) delete childEnv[key];
+      const child = spawn(process.execPath, [...nodeArgs, scriptPath, ...args], {
+        ...(cwd ? { cwd } : {}),
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+    });
+  }
+
+  async function withTemp(run) {
+    const dir = await mkdtemp(path.join(tmpdir(), "mobile-version-"));
+    try {
+      return await run(dir);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  function assertVersion(result) {
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, `${packageVersion}\n`);
+    assert.equal(result.stderr, "");
+  }
+
+  it("prints the package version for both forms without --platform (AC 1)", async () => {
+    for (const form of FORMS)
+      assertVersion(await runCli(form, {}, { unset: ["MOBILE_DEVICE_PLATFORM"] }));
+  });
+
+  it("leaves a missing lease registry absent (AC 2)", async () => {
+    await withTemp(async (dir) => {
+      const registry = path.join(dir, "no-such-registry");
+      for (const form of FORMS) {
+        assertVersion(await runCli(form, { MOBILE_DEVICE_LEASE_DIR: registry }));
+        assert.equal(existsSync(registry), false, `${form[0]} created the registry`);
+      }
+    });
+  });
+
+  it("works with an unreadable, unwritable lease registry (AC 2)", async () => {
+    await withTemp(async (dir) => {
+      const registry = path.join(dir, "locked-registry");
+      await mkdir(registry, { mode: 0o000 });
+      try {
+        for (const form of FORMS)
+          assertVersion(await runCli(form, { MOBILE_DEVICE_LEASE_DIR: registry }));
+      } finally {
+        await chmod(registry, 0o700);
+      }
+    });
+  });
+
+  it("never resolves an owner: a stub git on PATH is never run (AC 2)", async () => {
+    await withTemp(async (dir) => {
+      const bin = path.join(dir, "bin");
+      const marker = path.join(dir, "git-ran");
+      await mkdir(bin);
+      // The marker path reaches the stub through the environment, quoted, so no
+      // character in the temporary path can change what the stub runs.
+      await writeFile(path.join(bin, "git"), '#!/bin/sh\n: > "$AMDL_GIT_MARKER"\nexit 1\n', {
+        mode: 0o755,
+      });
+      // The stub directory is a relative PATH entry and the children run from the
+      // fixture directory, so a colon in the temporary path cannot split it.
+      const stubEnv = { PATH: `bin:${process.env.PATH}`, AMDL_GIT_MARKER: marker };
+      // Positive control: the stub, run as git from that PATH, writes the marker.
+      await new Promise((resolvePromise) =>
+        spawn("git", ["rev-parse"], {
+          cwd: dir,
+          env: { ...process.env, ...stubEnv },
+          stdio: "ignore",
+        }).on("close", resolvePromise),
+      );
+      assert.equal(existsSync(marker), true, "the stub git did not write its marker");
+      await rm(marker);
+      for (const form of FORMS) {
+        assertVersion(await runCli(form, stubEnv, { unset: ["MOBILE_DEVICE_OWNER"], cwd: dir }));
+        assert.equal(existsSync(marker), false, `${form[0]} resolved an owner through git`);
+      }
+    });
+  });
+
+  it("needs no registry access under Node's permission model (AC 2)", async () => {
+    const packageRoot = await realpath(path.dirname(path.dirname(scriptPath)));
+    const inside = (child, root) => child === root || child.startsWith(`${root}${path.sep}`);
+    // The fixture must sit outside the package's read grant: the first writable
+    // candidate outside the package wins (TMPDIR, the system temp directories,
+    // then the package's parent).
+    let dir;
+    for (const candidate of [tmpdir(), "/tmp", "/var/tmp", path.dirname(packageRoot)]) {
+      try {
+        if (inside(await realpath(candidate), packageRoot)) continue;
+        dir = await realpath(await mkdtemp(path.join(candidate, "mobile-permission-")));
+        break;
+      } catch {}
+    }
+    assert.ok(dir, "no writable temporary directory outside the package");
+    try {
+      // A newline in the registry path checks that denial records keep path boundaries.
+      const registry = path.join(dir, "permission\nregistry");
+      await mkdir(path.join(registry, "android"), { recursive: true });
+      assert.equal(
+        inside(await realpath(registry), packageRoot),
+        false,
+        "the registry is inside the read grant",
+      );
+      // The package directory is the only read grant (the probe loads from a data
+      // URL, not a file) and nothing may be written. Node's filesystem layer then
+      // denies access to this fixture by its direct paths. Node follows symbolic
+      // links, so a link inside the package pointing at the registry is outside
+      // what this test proves; the package ships none.
+      const nodeArgs = [
+        "--permission",
+        `--allow-fs-read=${packageRoot}`,
+        "--import",
+        `data:text/javascript;base64,${Buffer.from(PERMISSION_PROBE).toString("base64")}`,
+      ];
+      const env = { MOBILE_DEVICE_LEASE_DIR: registry };
+      const registries = [registry, path.join(await realpath(dir), path.basename(registry))];
+      // Each denial record is one JSON object per line, so a resource path keeps
+      // its boundaries even when it contains a newline.
+      const deniedRegistry = (stderr) =>
+        stderr
+          .split("\n")
+          .filter((line) => line.startsWith("PERMISSION-DENIED "))
+          .map((line) => JSON.parse(line.slice("PERMISSION-DENIED ".length)).resource)
+          .some((resource) =>
+            registries.some((root) => resource === root || resource.startsWith(`${root}${path.sep}`)),
+          );
+      // Both forms print the version with empty stderr. That rules out an uncaught
+      // denial everywhere; it rules out a caught one only where Node publishes
+      // denials on its diagnostics channel, which the Node 24 control below verifies.
+      // An inherited NODE_OPTIONS could widen the grants, so the children drop it.
+      const unset = ["NODE_OPTIONS"];
+      for (const form of FORMS) assertVersion(await runCli(form, env, { nodeArgs, unset }));
+      // Control: a registry-reading command under the same flags is denied.
+      const listed = await runCli(["list", "--platform", "android", "--json"], env, {
+        nodeArgs,
+        unset,
+      });
+      assert.notEqual(listed.code, 0, "list was not denied under the permission model");
+      assert.match(listed.stderr, /Access to this API has been restricted|ERR_ACCESS_DENIED/);
+      // Where Node publishes denials on its diagnostics channel, the probe reports
+      // every denied access, caught or not: a swallowed registry read still shows.
+      // The same child also reports the effective grants: no registry read or write.
+      const childEnv = { ...process.env, ...env };
+      delete childEnv.NODE_OPTIONS;
+      const swallowed = await new Promise((resolvePromise) => {
+        let stderr = "";
+        let stdout = "";
+        const child = spawn(
+          process.execPath,
+          [
+            ...nodeArgs,
+            "-e",
+            `const r = ${JSON.stringify(registry)};
+            process.stdout.write(JSON.stringify([process.permission.has("fs.read", r), process.permission.has("fs.write", r), process.permission.has("fs.write")]));
+            try { require("node:fs").readdirSync(r) } catch {}`,
+          ],
+          { env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        child.stdout.on("data", (chunk) => (stdout += chunk));
+        child.stderr.on("data", (chunk) => (stderr += chunk));
+        child.on("close", (code) => resolvePromise({ code, stdout, stderr }));
+      });
+      assert.equal(swallowed.code, 0, swallowed.stderr);
+      assert.deepEqual(
+        JSON.parse(swallowed.stdout),
+        [false, false, false],
+        "the permission run granted registry or write access",
+      );
+      const major = Number(process.versions.node.split(".")[0]);
+      if (major >= 24) {
+        assert.ok(
+          deniedRegistry(swallowed.stderr),
+          `the permission probe missed a caught denial: ${swallowed.stderr}`,
+        );
+        assert.ok(
+          deniedRegistry(listed.stderr),
+          "the permission probe did not report the list command's denial",
+        );
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("waits for the version write to complete before exiting (AC 1)", async () => {
+    await withTemp(async (dir) => {
+      const hook = path.join(dir, "flush-probe.mjs");
+      const log = path.join(dir, "flush.log");
+      await writeFile(hook, FLUSH_PROBE);
+      for (const form of FORMS) {
+        assertVersion(
+          await runCli(form, {
+            AMDL_FLUSH_LOG: log,
+            NODE_OPTIONS: `--import ${pathToFileURL(hook).href}`,
+          }),
+        );
+        assert.equal(existsSync(log), false, `${form[0]} exited before its stdout write completed`);
+      }
+    });
+  });
+
+  it("forwards --version after the exec separator to the delegated command", async () => {
+    await withTemp(async (dir) => {
+      const env = {
+        MOBILE_DEVICE_LEASE_DIR: path.join(dir, "leases"),
+        MOBILE_DEVICE_FAKE_CAPACITY: "emulator-5554",
+        MOBILE_DEVICE_OWNER: path.join(dir, "owner"),
+      };
+      const unset = [
+        "MOBILE_DEVICE_TOKEN",
+        "MOBILE_DEVICE_COMPAT_PREFIX",
+        "MOBILE_AVD_POOL_PREFIX",
+      ];
+      // A script delegate, so Node itself does not answer --version.
+      const delegate = path.join(dir, "delegate.mjs");
+      await writeFile(delegate, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
+      const acquired = await runCli(
+        ["acquire", "--platform", "android", "--no-boot", "--wait-seconds", "0", "--json"],
+        env,
+        { unset },
+      );
+      assert.equal(acquired.code, 0, acquired.stderr);
+      const lease = JSON.parse(acquired.stdout);
+      try {
+        const result = await runCli(
+          ["exec", "--platform", "android", "--", process.execPath, delegate, "--version"],
+          env,
+          { unset },
+        );
+        assert.equal(result.code, 0, result.stderr);
+        assert.deepEqual(
+          JSON.parse(result.stdout),
+          ["--version"],
+          "the delegate did not receive --version",
+        );
+      } finally {
+        await runCli(["release", "--platform", "android", "--token", lease.token], env, { unset });
+      }
+    });
+  });
+
+  it("lists --version in the usage text (AC 3)", async () => {
+    const result = await runCli(["no-such-command"]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /--version/);
+  });
+});
+
+// Test-only --import hook for permission-model runs: Node publishes each denied
+// filesystem access on the "node:permission-model:fs" diagnostics channel (Node
+// 24; Node 22 does not), and the hook writes one line to stderr per denial,
+// "PERMISSION-DENIED " followed by a JSON {permission, resource} record, whether
+// or not the caller catches it.
+const PERMISSION_PROBE = `
+import dc from "node:diagnostics_channel";
+dc.subscribe("node:permission-model:fs", (message) => {
+  process.stderr.write("PERMISSION-DENIED " + JSON.stringify({ permission: message.permission, resource: message.resource }) + "\\n");
+});
+`;
+
+// Test-only --import hook: defers the completion of every stdout write by 200 ms
+// and, if the process exits while a write is still pending, records that in
+// $AMDL_FLUSH_LOG. A CLI that exits before its write completes is caught.
+const FLUSH_PROBE = `
+import fs from "node:fs";
+const log = process.env.AMDL_FLUSH_LOG;
+let pending = 0;
+const original = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, encoding, callback) => {
+  const done = typeof encoding === "function" ? encoding : callback;
+  pending += 1;
+  return original(chunk, typeof encoding === "function" ? undefined : encoding, (error) => {
+    setTimeout(() => { pending -= 1; done?.(error); }, 200);
+  });
+};
+process.on("exit", () => { if (pending > 0) fs.appendFileSync(log, "exited with a pending stdout write\\n"); });
+`;
