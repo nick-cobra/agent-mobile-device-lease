@@ -64,7 +64,21 @@ import {
 // receives the whole line.
 if (process.argv[2] === "--version" || process.argv[2] === "version") {
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  await new Promise((resolveWrite) => process.stdout.write(`${manifest.version}\n`, resolveWrite));
+  // A failed write, through the callback or a stdout stream error such as EPIPE,
+  // is reported once and exits 1 after the diagnostic is flushed (#29).
+  const written = await new Promise((resolveWrite) => {
+    process.stdout.once("error", resolveWrite);
+    process.stdout.write(`${manifest.version}\n`, resolveWrite);
+  });
+  if (written) {
+    await new Promise((resolveReport) =>
+      process.stderr.write(
+        `device-lease: could not write the version: ${written.message ?? written}\n`,
+        resolveReport,
+      ),
+    );
+    process.exit(1);
+  }
   process.exit(0);
 }
 

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add `device-lease --version` and `device-lease version`, which print the installed package version without reading the lease registry, resolving an owner or requiring `--platform`.
+- `device-lease --version` and `device-lease version` now exit 1 with `device-lease: could not write the version: <reason>` when stdout cannot be written, for example a closed pipe, instead of exiting 0 or printing a stack trace.
 
 ## 0.1.6
 
