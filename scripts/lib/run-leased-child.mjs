@@ -3,6 +3,14 @@ import { constants } from "node:os";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const INSPECTION_FAILED = "Cannot inspect the command process tree with ps; cancellation requires host process access.";
+
+// Signal 0 only asks whether the target exists. A pid is positive, a group negative.
+function exists(target) {
+  try { process.kill(target, 0); return true; }
+  catch (error) { return error.code !== "ESRCH"; }
+}
+
 // Synchronous on purpose: while the event loop is blocked, an exited child
 // cannot be reaped, so its pid cannot be reused while its ancestry is read.
 function listProcesses(timeoutMs) {
@@ -12,10 +20,12 @@ function listProcesses(timeoutMs) {
   if (result.error?.code === "ETIMEDOUT") {
     throw new Error(`ps did not answer within ${timeoutMs / 1000} seconds, so only the command's own process group is stopped; commands started in their own process groups may still be running.`);
   }
-  if (result.error || result.status !== 0) throw new Error("Cannot inspect the command process tree with ps; cancellation requires host process access.");
-  return result.stdout.split("\n").flatMap((line) => {
+  if (result.error || result.status !== 0) throw new Error(INSPECTION_FAILED);
+  return result.stdout.split("\n").filter((line) => line.trim()).map((line) => {
     const row = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
-    return row ? [{ pid: Number(row[1]), parent: Number(row[2]), group: Number(row[3]), exited: row[4].startsWith("Z") }] : [];
+    // A cut-off or unreadable row could hide a descendant.
+    if (!row) throw new Error(INSPECTION_FAILED);
+    return { pid: Number(row[1]), parent: Number(row[2]), group: Number(row[3]), exited: row[4].startsWith("Z") };
   });
 }
 
@@ -24,6 +34,8 @@ function descendantGroups(pid, timeoutMs) {
   // Nested wrappers start their own groups. Capture them before signalling the
   // parent, while the ancestry still proves that they belong to this command.
   const rows = listProcesses(timeoutMs);
+  // The child is not reaped yet, so a complete listing has to show it.
+  if (!rows.some((row) => row.pid === pid)) throw new Error(INSPECTION_FAILED);
   const descendants = new Set([pid]);
   let changed = true;
   while (changed) {
@@ -42,27 +54,23 @@ function descendantGroups(pid, timeoutMs) {
   return groups;
 }
 
-function groupIsGone(group) {
-  try { process.kill(-group, 0); return false; }
-  catch (error) { return error.code === "ESRCH"; }
-}
-
 // macOS answers EPERM both for a group that holds only exited, unreaped
-// processes and for a live one that may not be signalled. Report the second,
-// and return the groups that were reported.
-function reportDeniedGroups(denied, timeoutMs) {
-  if (denied.length === 0) return [];
-  let rows;
+// processes and for a live one that may not be signalled. Describe the second.
+// `unreaped` is the command's own pid until the command is known to have ended.
+function describeDeniedGroups(denied, unreaped, timeoutMs) {
+  if (!denied.some((group) => exists(-group))) return new Map();
+  let rows = [];
   try { rows = listProcesses(timeoutMs); } catch {}
-  return denied.filter((group) => {
-    const members = rows?.filter((row) => row.group === group) ?? [];
-    // A host can hide other users' processes, so a missing group counts as
-    // stopped only when it no longer exists.
-    if (members.length === 0 && !(rows && groupIsGone(group))) process.stderr.write(`Could not confirm that process group ${group} stopped: signalling it was not permitted and ps could not list its processes.\n`);
-    else if (members.some((row) => !row.exited)) process.stderr.write(`Could not stop process group ${group}: signalling it was not permitted and it is still running.\n`);
-    else return false;
-    return true;
-  });
+  // A host that hides other users' processes also hides process 1, so exited
+  // members prove nothing there: a live one may be missing from the listing.
+  const complete = rows.some((row) => row.pid === 1);
+  const problems = new Map();
+  for (const group of denied.filter((candidate) => exists(-candidate))) {
+    const members = rows.filter((row) => row.group === group);
+    if (members.some((row) => !row.exited)) problems.set(group, `Could not stop process group ${group}: signalling it was not permitted and it is still running.\n`);
+    else if (!complete || members.length === 0 || (group === unreaped && !members.some((row) => row.pid === unreaped))) problems.set(group, `Could not confirm that process group ${group} stopped: signalling it was not permitted and ps could not list its processes.\n`);
+  }
+  return problems;
 }
 
 // The captured lease belongs to the caller. This helper only supervises the
@@ -83,6 +91,7 @@ export async function runLeasedChild(argv, {
   let finished = false, lost = false, interrupted;
   let heartbeat, monitor, renewing = false, stopping;
   let groups;
+  const reported = new Set();
   let abandon;
   const abandoned = new Promise((resolve) => { abandon = resolve; });
 
@@ -91,46 +100,69 @@ export async function runLeasedChild(argv, {
     try { return ownsLease() === true; }
     catch { return false; }
   };
+  const reaped = () => child.exitCode !== null || child.signalCode !== null;
+  // Forget a group once it is gone, so that its id is never signalled again. An
+  // id stays reserved while its group has members: after the child is reaped, a
+  // process that holds the child's pid can only be a newcomer.
+  const forgetGoneGroups = () => {
+    for (const group of groups) {
+      if (!exists(-group) || (group === child.pid && reaped() && exists(group))) groups.delete(group);
+    }
+  };
   // Returns the groups that refused the signal; one refusal never keeps the
   // remaining groups from being signalled.
   const signalGroups = (signal) => {
     const denied = [];
     if (!child.pid) return denied;
-    for (const group of groups ?? [child.pid]) {
+    forgetGoneGroups();
+    for (const group of groups) {
       try { process.kill(-group, signal); }
       catch (error) {
         if (error.code === "EPERM") denied.push(group);
-        else if (error.code !== "ESRCH") throw error;
+        else if (error.code === "ESRCH") groups.delete(group);
+        else throw error;
       }
     }
     return denied;
   };
-  const stop = (immediate = false) => {
-    if (!groups && child.pid && (child.exitCode !== null || child.signalCode !== null)) {
-      // Once reaped, the child has no ancestry left to read and its pid may be
-      // reused during a slow listing. Its own group can still hold descendants.
-      groups = new Set([child.pid]);
+  const report = (denied) => {
+    for (const [group, problem] of describeDeniedGroups(denied, reaped() ? undefined : child.pid, inspectionTimeoutMs)) {
+      if (!reported.has(group)) process.stderr.write(problem);
+      reported.add(group);
     }
+  };
+  const stop = (immediate = false) => {
     if (!groups && child.pid) {
-      try { groups = descendantGroups(child.pid, inspectionTimeoutMs); }
-      catch (error) {
-        // Stop the known group even if its descendants cannot be listed.
-        // The diagnostic makes that protection limit visible to the caller.
-        groups = new Set([child.pid]);
-        process.stderr.write(`${error.message}\n`);
+      // Once reaped, the child has no ancestry left to read. Its own group can
+      // still hold descendants.
+      if (reaped()) groups = new Set([child.pid]);
+      else {
+        try { groups = descendantGroups(child.pid, inspectionTimeoutMs); }
+        catch (error) {
+          // Stop the known group even if its descendants cannot be listed.
+          // The diagnostic makes that protection limit visible to the caller.
+          groups = new Set([child.pid]);
+          process.stderr.write(`${error.message}\n`);
+        }
       }
     }
-    if (immediate) reportDeniedGroups(signalGroups("SIGKILL"), inspectionTimeoutMs);
+    if (immediate) report(signalGroups("SIGKILL"));
     if (!stopping) {
       stopping = (async () => {
         if (immediate) return;
         signalGroups("SIGTERM");
         // Keep the escalation even if the group leader exits first: a
         // descendant may ignore SIGTERM and still be using the device.
-        await delay(terminationGraceMs);
-        const reported = reportDeniedGroups(signalGroups("SIGKILL"), inspectionTimeoutMs);
+        for (const end = performance.now() + terminationGraceMs; performance.now() < end;) {
+          await delay(Math.min(50, terminationGraceMs));
+          if (groups) forgetGoneGroups();
+        }
+        const denied = signalGroups("SIGKILL");
+        // Let an exited child be reaped before judging what is left.
+        for (let i = 0; i < 20 && denied.some((group) => exists(-group)); i++) await delay(25);
+        report(denied);
         // Waiting for a child that cannot be stopped could take forever.
-        if (reported.includes(child.pid)) { child.unref(); abandon({ code: null, signal: null }); }
+        if (reported.has(child.pid)) { child.unref(); abandon({ code: null, signal: null }); }
       })();
     }
     return stopping;
