@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.7
+
+- Stop nested wrappers' process groups on a busy host: `exec` now gives `ps` 10 seconds to list the command's process tree instead of one. If `ps` still does not answer, `exec` stops the command's own group and reports that nested groups may still be running.
+- Report a lost lease instead of crashing with `kill EPERM`. macOS returns `EPERM` for a process group that holds only exited, unreaped processes. A refused signal no longer keeps the remaining groups from being stopped, and a group that is still running afterwards is reported.
 - Add `device-lease --version` and `device-lease version`, which print the installed package version without reading the lease registry, resolving an owner or requiring `--platform`.
 - `device-lease --version` and `device-lease version` now exit 1 with `device-lease: could not write the version: <reason>` when stdout cannot be written, for example a closed pipe, instead of exiting 0 or printing a stack trace.
 

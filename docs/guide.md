@@ -193,7 +193,9 @@ also stop the command. A final ownership check fences short commands' results.
 
 Cancellation captures observable descendant process groups with `ps`, signals
 them with `SIGTERM` and escalates to `SIGKILL` after 750 ms, even if the group
-leader exits first. It includes nested wrappers' separate SDK groups. Only
+leader exits first. `ps` has 10 seconds to answer. If it fails or takes longer,
+the wrapper reports that and stops only the command's own process group, so
+nested groups may still be running. Otherwise it includes nested wrappers' separate SDK groups. Only
 groups belonging to the spawned command are signalled; no device shutdown or
 successor release is performed. See [the command reference](commands.md#execute-against-an-existing-lease)
 for host permission, scheduling, daemonisation and forced-termination limits.

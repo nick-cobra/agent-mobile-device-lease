@@ -49,7 +49,7 @@ No checkout of this tool repository is required.
 For personal use, install once and then add the [personal agent rule](docs/agent-instructions.md):
 
 ```sh
-npm install --global github:nick-cobra/agent-mobile-device-lease#v0.1.6
+npm install --global github:nick-cobra/agent-mobile-device-lease#v0.1.7
 device-lease doctor --platform android
 device-lease adoption-check --scope personal
 ```
@@ -57,8 +57,8 @@ device-lease adoption-check --scope personal
 For a project/team workflow, install in the application and commit its lockfile:
 
 ```sh
-pnpm add -D github:nick-cobra/agent-mobile-device-lease#v0.1.6
-# Or: npm install --save-dev github:nick-cobra/agent-mobile-device-lease#v0.1.6
+pnpm add -D github:nick-cobra/agent-mobile-device-lease#v0.1.7
+# Or: npm install --save-dev github:nick-cobra/agent-mobile-device-lease#v0.1.7
 pnpm exec device-lease doctor --platform android
 pnpm exec device-lease adoption-check --scope project
 ```

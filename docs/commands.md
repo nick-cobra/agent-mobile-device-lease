@@ -213,13 +213,19 @@ host's `ps`, sends `SIGTERM`, then sends `SIGKILL` after **750 ms**. Escalation
 continues if the root exits first, so a descendant ignoring `SIGTERM` is stopped.
 The wrapper returns nonzero, preserves successor metadata and does not release
 the task lease. Nested wrappers' separate groups are included when their ancestry
-can still be observed. `SIGINT`/`SIGTERM` received by the wrapper follows the same
+can still be observed. `ps` has **10 seconds** to answer, because it can take
+seconds on a busy host; the command is signalled once it answers, normally within
+milliseconds. `SIGINT`/`SIGTERM` received by the wrapper follows the same
 cleanup and returns 130/143 respectively.
 
 These intervals are scheduled on the local event loop, not a hard real-time
 guarantee. SDK work already accepted by a device cannot be undone. Host process
-inspection must be permitted to find detached descendant groups; restrictions
-are reported and the known command group is still stopped. Processes that have
+inspection must be permitted to find detached descendant groups. If `ps` fails or
+misses its 10-second limit, the wrapper reports it and stops only the command's
+own process group, so nested groups may still be running. A group that refuses
+the final `SIGKILL` is reported if it is still running or its state cannot be
+read, and the other groups are still stopped. The wrapper then returns nonzero
+without waiting for a command it could not stop. Processes that have
 already daemonised/reparented beyond observable ancestry and a wrapper forcibly
 killed with `SIGKILL` cannot be reliably cleaned up. Keep device work supervised
 and finish it before the launcher returns. Unwrapped SDK access remains outside
