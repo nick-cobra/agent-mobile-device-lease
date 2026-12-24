@@ -302,18 +302,22 @@ test("exited members do not explain a refusal on Linux, where a live member may 
   assert.match(stderr, new RegExp(`^Could not confirm that process group ${nestedPid} stopped:.*\\n$`));
 }));
 
-test("a listing that hides other users' processes is reported and its visible groups are stopped", { timeout: 60000 }, (t) => fixture(async (f) => {
-  const [visible, hidden] = [await f.script("visible", ignoreTerm), await f.script("hidden", ignoreTerm)];
-  const command = await f.script("command", `${ignoreTerm}for(const file of ${JSON.stringify([visible.file, hidden.file])})spawn(process.execPath,[file],{stdio:'ignore',detached:true}).unref();`);
-  await f.stubPs(`pid=$(cat '${command.pidFile}')\nnested=$(cat '${visible.pidFile}')\necho "$pid 2 $pid S"\necho "$nested $pid $nested S"`);
-  let visiblePid, hiddenPid;
-  const { result, stderr, pid, signalled } = await supervise(t, f, command, { ready: async () => { visiblePid = await f.pid(visible); hiddenPid = await f.pid(hidden); } });
-  assert.deepEqual(result, lostResult);
-  assert.match(stderr, /^ps does not show other users' processes on this host.*may still be running\.\n$/);
-  assert.deepEqual(groupsIn(signalled), [pid, visiblePid]);
-  await until(() => !running(pid) && !running(visiblePid), "the visible groups to stop");
-  assert.ok(running(hiddenPid));
-}));
+// A command started as another user is hidden too, but its visible children
+// still name it as their parent.
+for (const [name, commandRow] of [["other users' processes", 'echo "$pid 2 $pid S"\n'], ["other users' processes and the command", ""]]) {
+  test(`a listing that hides ${name} is reported and its visible groups are stopped`, { timeout: 60000 }, (t) => fixture(async (f) => {
+    const [visible, hidden] = [await f.script("visible", ignoreTerm), await f.script("hidden", ignoreTerm)];
+    const command = await f.script("command", `${ignoreTerm}for(const file of ${JSON.stringify([visible.file, hidden.file])})spawn(process.execPath,[file],{stdio:'ignore',detached:true}).unref();`);
+    await f.stubPs(`pid=$(cat '${command.pidFile}')\nnested=$(cat '${visible.pidFile}')\n${commandRow}echo "$nested $pid $nested S"`);
+    let visiblePid, hiddenPid;
+    const { result, stderr, pid, signalled } = await supervise(t, f, command, { ready: async () => { visiblePid = await f.pid(visible); hiddenPid = await f.pid(hidden); } });
+    assert.deepEqual(result, lostResult);
+    assert.match(stderr, /^ps does not show other users' processes on this host.*may still be running\.\n$/);
+    assert.deepEqual(groupsIn(signalled), [pid, visiblePid]);
+    await until(() => !running(pid) && !running(visiblePid), "the visible groups to stop");
+    assert.ok(running(hiddenPid));
+  }));
+}
 
 test("a refused group that disappears during the next listing is not reported", { timeout: 60000 }, (t) => fixture(async (f) => {
   const command = await f.script("command", "");

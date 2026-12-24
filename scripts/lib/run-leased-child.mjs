@@ -34,10 +34,17 @@ function descendantGroups(pid, timeoutMs) {
   // Nested wrappers start their own groups. Capture them before signalling the
   // parent, while the ancestry still proves that they belong to this command.
   const rows = listProcesses(timeoutMs);
-  // The child is not reaped yet, so a complete listing has to show it.
-  if (!rows.some((row) => row.pid === pid)) throw new Error(INSPECTION_FAILED);
-  // Only a host that hides other users' processes leaves out process 1.
-  if (!rows.some((row) => row.pid === 1)) process.stderr.write("ps does not show other users' processes on this host; commands started as another user may still be running.\n");
+  const commandListed = rows.some((row) => row.pid === pid);
+  if (rows.some((row) => row.pid === 1)) {
+    // The child is not reaped yet, so a complete listing has to show it.
+    if (!commandListed) throw new Error(INSPECTION_FAILED);
+  } else {
+    // Only a host that hides other users' processes leaves out process 1. It
+    // also hides a command that runs as another user, but not that command's
+    // visible children. Without either there is nothing to go on.
+    if (!commandListed && !rows.some((row) => row.parent === pid)) throw new Error(INSPECTION_FAILED);
+    process.stderr.write("ps does not show other users' processes on this host; commands started as another user may still be running.\n");
+  }
   const descendants = new Set([pid]);
   let changed = true;
   while (changed) {
