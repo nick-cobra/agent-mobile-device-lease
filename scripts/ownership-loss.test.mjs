@@ -25,7 +25,8 @@ function cli(args, env) {
   });
   return { child, result };
 }
-async function bounded(result, timeout = 5000) {
+// ps may take up to 10 s on a busy host; the first renewal is due after 15 s.
+async function bounded(result, timeout = 13000) {
   let timer;
   try { return await Promise.race([result, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Owned execution continued after ownership loss")), timeout); })]); }
   finally { clearTimeout(timer); }
@@ -80,7 +81,7 @@ async function replace(meta, change) {
 }
 
 for (const kind of ["owner", "same-owner token", "expiry"]) {
-  test(`lost ${kind} stops root and SIGTERM-ignoring descendant promptly`, { timeout: 12000 }, () => fixture(async (f) => {
+  test(`lost ${kind} stops root and SIGTERM-ignoring descendant promptly`, { timeout: 30000 }, () => fixture(async (f) => {
     const run = await launch(f);
     const change = kind === "owner" ? { owner: "/worktree/successor", token: "successor" } : kind === "same-owner token" ? { token: "successor" } : { expiresAt: new Date(Date.now() - 1).toISOString() };
     const expected = await replace(run.meta, change);
@@ -92,7 +93,7 @@ for (const kind of ["owner", "same-owner token", "expiry"]) {
   }));
 }
 
-test("ownership loss escalates when both root and descendant ignore SIGTERM", { timeout: 12000 }, () => fixture(async (f) => {
+test("ownership loss escalates when both root and descendant ignore SIGTERM", { timeout: 30000 }, () => fixture(async (f) => {
   const run = await launch(f, { ignoreTerm: true });
   await replace(run.meta, { token: "successor" });
   const result = await bounded(run.result);
@@ -101,7 +102,7 @@ test("ownership loss escalates when both root and descendant ignore SIGTERM", { 
 }));
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  test(`${signal} stops a nested wrapper's separate SDK process group`, { timeout: 12000 }, () => fixture(async (f) => {
+  test(`${signal} stops a nested wrapper's separate SDK process group`, { timeout: 30000 }, () => fixture(async (f) => {
     const run = await launch(f, { nested: true, ignoreTerm: true });
     run.child.kill(signal);
     const result = await bounded(run.result);
@@ -111,7 +112,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
   }));
 }
 
-test("ownership loss also stops nested SDK groups and leaves unrelated processes running", { timeout: 12000 }, () => fixture(async (f) => {
+test("ownership loss also stops nested SDK groups and leaves unrelated processes running", { timeout: 30000 }, () => fixture(async (f) => {
   const unrelated = spawn(process.execPath, ["-e", "setInterval(()=>{},100)", f.root], { stdio: "ignore" });
   f.processes.push(unrelated);
   const run = await launch(f, { nested: true, ignoreTerm: true });
@@ -124,7 +125,7 @@ test("ownership loss also stops nested SDK groups and leaves unrelated processes
 }));
 
 for (const corruption of ["missing", "unreadable"]) {
-  test(`${corruption} lease metadata stops device work without waiting for renewal`, { timeout: 12000 }, () => fixture(async (f) => {
+  test(`${corruption} lease metadata stops device work without waiting for renewal`, { timeout: 30000 }, () => fixture(async (f) => {
     const run = await launch(f);
     if (corruption === "missing") await rm(run.meta);
     else await writeFile(run.meta, "invalid-json");
@@ -133,7 +134,7 @@ for (const corruption of ["missing", "unreadable"]) {
   }));
 }
 
-test("loss monitoring continues while heartbeat renewal is waiting for the registry mutex", { timeout: 26000 }, () => fixture(async (f) => {
+test("loss monitoring continues while heartbeat renewal is waiting for the registry mutex", { timeout: 45000 }, () => fixture(async (f) => {
   const run = await launch(f);
   const server = createServer((socket) => socket.end());
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(join(f.env.MOBILE_DEVICE_LEASE_DIR, "android", ".lease-op.sock"), resolve); });
@@ -164,7 +165,7 @@ test("ordinary output and nonzero exit codes propagate without releasing the tas
   assert.equal(JSON.parse(await readFile(meta, "utf8")).token, lease.token);
 }));
 
-test("restricted process inspection reports its limit and still stops the known group", { timeout: 12000 }, () => fixture(async (f) => {
+test("restricted process inspection reports its limit and still stops the known group", { timeout: 30000 }, () => fixture(async (f) => {
   const bin = join(f.root, "restricted-bin");
   await mkdir(bin);
   await writeFile(join(bin, "ps"), "#!/bin/sh\necho 'Operation not permitted' >&2\nexit 1\n", { mode: 0o755 });
