@@ -13,8 +13,8 @@ function exists(target) {
 
 // Synchronous on purpose: while the event loop is blocked, an exited child
 // cannot be reaped, so its pid cannot be reused while its ancestry is read.
-function listProcesses(timeoutMs) {
-  const result = spawnSync("ps", ["-ax", "-o", "pid=,ppid=,pgid=,stat="], {
+function listProcesses(timeoutMs, ps = "ps") {
+  const result = spawnSync(ps, ["-ax", "-o", "pid=,ppid=,pgid=,stat="], {
     encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
   });
   if (result.error?.code === "ETIMEDOUT") {
@@ -34,17 +34,12 @@ function descendantGroups(pid, timeoutMs) {
   // Nested wrappers start their own groups. Capture them before signalling the
   // parent, while the ancestry still proves that they belong to this command.
   const rows = listProcesses(timeoutMs);
-  const commandListed = rows.some((row) => row.pid === pid);
-  if (rows.some((row) => row.pid === 1)) {
-    // The child is not reaped yet, so a complete listing has to show it.
-    if (!commandListed) throw new Error(INSPECTION_FAILED);
-  } else {
-    // Only a host that hides other users' processes leaves out process 1. It
-    // also hides a command that runs as another user, but not that command's
-    // visible children. Without either there is nothing to go on.
-    if (!commandListed && !rows.some((row) => row.parent === pid)) throw new Error(INSPECTION_FAILED);
-    process.stderr.write("ps does not show other users' processes on this host; commands started as another user may still be running.\n");
-  }
+  // Only a host that hides other users' processes leaves out process 1. It also
+  // hides a command that runs as another user, but not that command's visible
+  // children. Elsewhere a complete listing has to show the unreaped command.
+  const restricted = !rows.some((row) => row.pid === 1);
+  if (rows.length === 0 || (!restricted && !rows.some((row) => row.pid === pid))) throw new Error(INSPECTION_FAILED);
+  if (restricted) process.stderr.write("ps does not show other users' processes on this host; commands started as another user may still be running.\n");
   const descendants = new Set([pid]);
   let changed = true;
   while (changed) {
@@ -65,17 +60,18 @@ function descendantGroups(pid, timeoutMs) {
 
 // macOS answers EPERM both for a group that holds only exited, unreaped
 // processes and for a live one that may not be signalled. Describe the second.
-// Exited members explain a refusal only on macOS. Its ps is set-user-ID root and
-// lists every process of every user; a sandbox stops it from running at all, so
-// a listing that shows process 1 has not left out a live member of the group.
+// Exited members explain a refusal only on macOS. There the caller passes
+// /bin/ps, not whichever ps is on PATH. It is set-user-ID root and lists every
+// process of every user, and a sandbox stops it from running at all, so a
+// listing that shows process 1 has not left out a live member of the group.
 // Linux delivers signals to exited processes, so a refusal there means that
 // another member may be alive and hidden from the listing.
 // `unreaped` is the command's own pid until the command is known to have ended;
 // `isPresent` forgets a group that it finds gone.
-function describeDeniedGroups(denied, unreaped, timeoutMs, isPresent) {
+function describeDeniedGroups(denied, unreaped, timeoutMs, isPresent, ps) {
   if (!denied.some(isPresent)) return new Map();
   let rows = [];
-  try { rows = listProcesses(timeoutMs); } catch {}
+  try { rows = listProcesses(timeoutMs, ps); } catch {}
   const exitedExplainsRefusal = process.platform === "darwin" && rows.some((row) => row.pid === 1);
   const problems = new Map();
   for (const group of denied.filter(isPresent)) {
@@ -98,6 +94,7 @@ export async function runLeasedChild(argv, {
   // ps can take seconds on a busy host. Giving up early would leave nested
   // groups running, which is worse than a late stop.
   inspectionTimeoutMs = 10_000,
+  confirmingPs = process.platform === "darwin" ? "/bin/ps" : "ps",
 }) {
   const [command, ...args] = argv;
   const child = spawn(command, args, { env, stdio: "inherit", detached: true });
@@ -141,7 +138,7 @@ export async function runLeasedChild(argv, {
     return denied;
   };
   const report = (denied) => {
-    for (const [group, problem] of describeDeniedGroups(denied, reaped() ? undefined : child.pid, inspectionTimeoutMs, isPresent)) {
+    for (const [group, problem] of describeDeniedGroups(denied, reaped() ? undefined : child.pid, inspectionTimeoutMs, isPresent, confirmingPs)) {
       if (!reported.has(group)) process.stderr.write(problem);
       reported.add(group);
     }

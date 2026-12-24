@@ -179,7 +179,7 @@ test("exec returns when its command refuses to be stopped", { timeout: 60000 }, 
 
 // Runs the supervisor in this process, so a signal's result can be injected and
 // every attempt to signal a group is recorded.
-async function supervise(t, f, command, { deny = () => false, kill: onKill, inspectionTimeoutMs = 10000, platform = process.platform, ready, ownsLease, afterLoss } = {}) {
+async function supervise(t, f, command, { deny = () => false, kill: onKill, inspectionTimeoutMs = 10000, platform = process.platform, confirmingPs, ready, ownsLease, afterLoss } = {}) {
   const originalPath = process.env.PATH;
   const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
   const kill = process.kill.bind(process);
@@ -196,7 +196,7 @@ async function supervise(t, f, command, { deny = () => false, kill: onKill, insp
   try {
     const supervised = runLeasedChild([process.execPath, command.file], {
       env: f.env, ownsLease: ownsLease ?? (() => owned), renewLease: async () => true,
-      heartbeatMs: 60000, ownershipPollMs: 20, inspectionTimeoutMs,
+      heartbeatMs: 60000, ownershipPollMs: 20, inspectionTimeoutMs, confirmingPs,
     });
     const pid = await f.pid(command);
     await ready?.(pid);
@@ -286,8 +286,8 @@ wait; exec { "sleep" } "sleep", "0";`);
   assert.equal(stderr, "");
 }));
 
-// This is why process 1 in a macOS listing proves that no live member of a
-// group is missing from it: ps shows all users' processes or does not run.
+// This is why process 1 in a /bin/ps listing proves that no live member of a
+// group is missing from it: that ps shows all users' processes or does not run.
 test("macOS lists every user's processes or none", { skip: process.platform !== "darwin" }, () => {
   const args = ["-ax", "-o", "pid=,uid="];
   const open = spawnSync("/bin/ps", args, { encoding: "utf8" });
@@ -299,6 +299,22 @@ test("macOS lists every user's processes or none", { skip: process.platform !== 
   assert.equal(sandboxed.stdout, "");
 });
 
+test("a partial listing from another ps on PATH does not hide a running macOS group", { timeout: 60000 }, (t) => fixture(async (f) => {
+  const nested = await f.script("nested", ignoreTerm);
+  const command = await f.script("command", `spawn(process.execPath,[${JSON.stringify(nested.file)}],{stdio:'ignore',detached:true}).unref();`);
+  const listed = join(f.root, "listed");
+  await f.stubPs(`pid=$(cat '${nested.pidFile}')\nif [ -e '${listed}' ]; then echo "1 0 1 S"; echo "999999 1 $pid Z"; exit 0; fi\n/bin/ps "$@" && : > '${listed}'`);
+  let nestedPid;
+  const { result, stderr } = await supervise(t, f, command, {
+    platform: "darwin",
+    ready: async () => { nestedPid = await f.pid(nested); },
+    deny: (group, signal) => group === nestedPid && signal === "SIGKILL",
+  });
+  assert.deepEqual(result, lostResult);
+  assert.ok(running(nestedPid));
+  assert.match(stderr, new RegExp(`^Could not stop process group ${nestedPid}:.*still running.*\\n$`));
+}));
+
 test("exited members do not explain a refusal on Linux, where a live member may be hidden", { timeout: 60000 }, (t) => fixture(async (f) => {
   const nested = await f.script("nested", ignoreTerm);
   const command = await f.script("command", `spawn(process.execPath,[${JSON.stringify(nested.file)}],{stdio:'ignore',detached:true}).unref();`);
@@ -306,7 +322,7 @@ test("exited members do not explain a refusal on Linux, where a live member may 
   await f.stubPs(`pid=$(cat '${nested.pidFile}')\nif [ -e '${listed}' ]; then echo "1 0 1 S"; echo "999999 1 $pid Z"; exit 0; fi\n/bin/ps "$@" && : > '${listed}'`);
   let nestedPid;
   const { result, stderr } = await supervise(t, f, command, {
-    platform: "linux",
+    platform: "linux", confirmingPs: "ps",
     ready: async () => { nestedPid = await f.pid(nested); },
     deny: (group, signal) => group === nestedPid && signal === "SIGKILL",
   });
@@ -332,6 +348,16 @@ for (const [name, commandRow] of [["other users' processes", 'echo "$pid 2 $pid 
   }));
 }
 
+test("a listing that hides the whole command is reported and its own group is stopped", { timeout: 60000 }, (t) => fixture(async (f) => {
+  const command = await f.script("command", ignoreTerm);
+  await f.stubPs('echo "999999 2 999999 S"');
+  const { result, stderr, pid, signalled } = await supervise(t, f, command);
+  assert.deepEqual(result, lostResult);
+  assert.match(stderr, /^ps does not show other users' processes on this host.*may still be running\.\n$/);
+  assert.deepEqual(groupsIn(signalled), [pid]);
+  await until(() => !running(pid), "the command to stop");
+}));
+
 test("a refused group that disappears during the next listing is not reported", { timeout: 60000 }, (t) => fixture(async (f) => {
   const command = await f.script("command", "");
   const nested = await f.script("nested", ignoreTerm);
@@ -342,6 +368,7 @@ test("a refused group that disappears during the next listing is not reported", 
   let nestedPid;
   const { result, stderr } = await supervise(t, f, command, {
     ready: async () => { nestedPid = await f.pid(nested); },
+    confirmingPs: "ps",
     deny: (_group, signal) => signal === "SIGKILL",
   });
   assert.deepEqual(result, lostResult);
@@ -463,7 +490,7 @@ for (const [name, second] of [
     const listed = join(f.root, "listed");
     await f.stubPs(`pid=$(cat '${command.pidFile}')\nif [ -e '${listed}' ]; then ${second}; fi\n/bin/ps "$@" && : > '${listed}'`);
     const { result, stderr, pid, elapsedMs } = await supervise(t, f, command, {
-      deny: (_group, signal) => signal === "SIGKILL", inspectionTimeoutMs: 5000,
+      deny: (_group, signal) => signal === "SIGKILL", inspectionTimeoutMs: 5000, confirmingPs: "ps",
       afterLoss: async () => { assert.ok(running(await f.pid(command)), "the command must still be running"); },
     });
     assert.deepEqual(result, lostResult);
@@ -496,7 +523,7 @@ test("a ps that misses its deadline is reported and only the command's own group
 test("a missed deadline does not claim that a command which refuses to stop was stopped", { timeout: 60000 }, (t) => fixture(async (f) => {
   await f.stubPs("exec sleep 30");
   const command = await f.script("command", ignoreTerm);
-  const { result, stderr, pid } = await supervise(t, f, command, { inspectionTimeoutMs: 1000, deny: () => true });
+  const { result, stderr, pid } = await supervise(t, f, command, { inspectionTimeoutMs: 1000, confirmingPs: "ps", deny: () => true });
   assert.deepEqual(result, lostResult);
   assert.ok(running(pid), "the command must still be running");
   assert.doesNotMatch(stderr, /is stopped|was stopped/);
