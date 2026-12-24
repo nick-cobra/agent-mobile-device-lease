@@ -178,8 +178,9 @@ test("exec returns when its command refuses to be stopped", { timeout: 60000 }, 
 
 // Runs the supervisor in this process, so a signal's result can be injected and
 // every attempt to signal a group is recorded.
-async function supervise(t, f, command, { deny = () => false, kill: onKill, inspectionTimeoutMs = 10000, ready, ownsLease, afterLoss } = {}) {
+async function supervise(t, f, command, { deny = () => false, kill: onKill, inspectionTimeoutMs = 10000, platform = process.platform, ready, ownsLease, afterLoss } = {}) {
   const originalPath = process.env.PATH;
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
   const kill = process.kill.bind(process);
   const signalled = [];
   let stderr = "", owned = true, lostAt;
@@ -190,6 +191,7 @@ async function supervise(t, f, command, { deny = () => false, kill: onKill, insp
   });
   t.mock.method(process.stderr, "write", (text) => { stderr += text; return true; });
   process.env.PATH = f.env.PATH;
+  Object.defineProperty(process, "platform", { ...originalPlatform, value: platform });
   try {
     const supervised = runLeasedChild([process.execPath, command.file], {
       env: f.env, ownsLease: ownsLease ?? (() => owned), renewLease: async () => true,
@@ -203,6 +205,7 @@ async function supervise(t, f, command, { deny = () => false, kill: onKill, insp
     await afterLoss?.();
     return { result, stderr, pid, signalled, elapsedMs: Date.now() - lostAt };
   } finally {
+    Object.defineProperty(process, "platform", originalPlatform);
     process.env.PATH = originalPath;
     t.mock.restoreAll();
   }
@@ -260,10 +263,11 @@ for (const refusing of ["the command's own", "the first nested"]) {
 
 test("a denied final signal is silent when only exited processes remain", { timeout: 60000 }, (t) => fixture(async (f) => {
   await f.stubPs('exec /bin/ps "$@"');
-  // Each helper reports ready only after its parent has exited, so it is outside
-  // the command's ancestry by then.
-  // The zombie stays in the command's group. Its parent, which never waits for
-  // it, has its own group and is no longer a descendant of the command.
+  // The zombie stays in the command's group. Its parent, the holder, never waits
+  // for it and has its own group. The holder reports ready only after its own
+  // parent has exited, so it is outside the command's ancestry by then. The
+  // zombie reports earlier, so both must be awaited: stopping the holder would
+  // let the zombie be reaped.
   const perl = await f.perl("holder", `if (!fork) { my $parent = $$; if (!fork) { if (!fork) { record("zombie"); POSIX::_exit(0); }
   setpgrp(0, 0); select(undef, undef, undef, 0.02) while getppid() == $parent; record("holder"); sleep 1 while 1; } POSIX::_exit(0); }
 wait; exec { "sleep" } "sleep", "0";`);
@@ -271,12 +275,43 @@ wait; exec { "sleep" } "sleep", "0";`);
   let zombie;
   const { result, stderr, signalled } = await supervise(t, f, command, {
     ready: async () => { await f.pid(f.pidFile("holder")); zombie = await f.pid(f.pidFile("zombie")); await until(() => stateOf(zombie).startsWith("Z"), "the zombie"); },
+    // Only macOS refuses to signal a group because its members have exited.
+    platform: "darwin",
     deny: (_group, signal) => signal === "SIGKILL",
     afterLoss: () => { assert.match(stateOf(zombie), /^Z/, "the exited member must still be unreaped"); },
   });
   assert.deepEqual(result, lostResult);
   assert.ok(signalled.some(({ signal }) => signal === "SIGKILL"), "the final signal must have been sent and refused");
   assert.equal(stderr, "");
+}));
+
+test("exited members do not explain a refusal on Linux, where a live member may be hidden", { timeout: 60000 }, (t) => fixture(async (f) => {
+  const nested = await f.script("nested", ignoreTerm);
+  const command = await f.script("command", `spawn(process.execPath,[${JSON.stringify(nested.file)}],{stdio:'ignore',detached:true}).unref();`);
+  const listed = join(f.root, "listed");
+  await f.stubPs(`pid=$(cat '${nested.pidFile}')\nif [ -e '${listed}' ]; then echo "1 0 1 S"; echo "999999 1 $pid Z"; exit 0; fi\n/bin/ps "$@" && : > '${listed}'`);
+  let nestedPid;
+  const { result, stderr } = await supervise(t, f, command, {
+    platform: "linux",
+    ready: async () => { nestedPid = await f.pid(nested); },
+    deny: (group, signal) => group === nestedPid && signal === "SIGKILL",
+  });
+  assert.deepEqual(result, lostResult);
+  assert.ok(running(nestedPid));
+  assert.match(stderr, new RegExp(`^Could not confirm that process group ${nestedPid} stopped:.*\\n$`));
+}));
+
+test("a listing that hides other users' processes is reported", { timeout: 60000 }, (t) => fixture(async (f) => {
+  const nested = await f.script("nested", ignoreTerm);
+  const command = await f.script("command", `${ignoreTerm}spawn(process.execPath,[${JSON.stringify(nested.file)}],{stdio:'ignore',detached:true}).unref();`);
+  await f.stubPs(`echo "$(cat '${command.pidFile}') 2 $(cat '${command.pidFile}') S"`);
+  let nestedPid;
+  const { result, stderr, pid, signalled } = await supervise(t, f, command, { ready: async () => { nestedPid = await f.pid(nested); } });
+  assert.deepEqual(result, lostResult);
+  assert.match(stderr, /^ps does not show other users' processes on this host.*may still be running\.\n$/);
+  assert.deepEqual(groupsIn(signalled), [pid]);
+  await until(() => !running(pid), "the command to stop");
+  assert.ok(running(nestedPid));
 }));
 
 test("a refused group that disappears during the next listing is not reported", { timeout: 60000 }, (t) => fixture(async (f) => {

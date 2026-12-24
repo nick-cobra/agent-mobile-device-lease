@@ -36,6 +36,8 @@ function descendantGroups(pid, timeoutMs) {
   const rows = listProcesses(timeoutMs);
   // The child is not reaped yet, so a complete listing has to show it.
   if (!rows.some((row) => row.pid === pid)) throw new Error(INSPECTION_FAILED);
+  // Only a host that hides other users' processes leaves out process 1.
+  if (!rows.some((row) => row.pid === 1)) process.stderr.write("ps does not show other users' processes on this host; commands started as another user may still be running.\n");
   const descendants = new Set([pid]);
   let changed = true;
   while (changed) {
@@ -56,19 +58,19 @@ function descendantGroups(pid, timeoutMs) {
 
 // macOS answers EPERM both for a group that holds only exited, unreaped
 // processes and for a live one that may not be signalled. Describe the second.
+// Linux delivers signals to exited processes, so exited members never explain a
+// refusal there: another member may be alive and hidden from the listing.
 // `unreaped` is the command's own pid until the command is known to have ended.
 function describeDeniedGroups(denied, unreaped, timeoutMs) {
   if (!denied.some((group) => exists(-group))) return new Map();
   let rows = [];
   try { rows = listProcesses(timeoutMs); } catch {}
-  // A host that hides other users' processes also hides process 1, so exited
-  // members prove nothing there: a live one may be missing from the listing.
-  const complete = rows.some((row) => row.pid === 1);
+  const exitedExplainsRefusal = process.platform === "darwin" && rows.some((row) => row.pid === 1);
   const problems = new Map();
   for (const group of denied.filter((candidate) => exists(-candidate))) {
     const members = rows.filter((row) => row.group === group);
     if (members.some((row) => !row.exited)) problems.set(group, `Could not stop process group ${group}: signalling it was not permitted and it is still running.\n`);
-    else if (!complete || members.length === 0 || (group === unreaped && !members.some((row) => row.pid === unreaped))) problems.set(group, `Could not confirm that process group ${group} stopped: signalling it was not permitted and ps could not list its processes.\n`);
+    else if (!exitedExplainsRefusal || members.length === 0 || (group === unreaped && !members.some((row) => row.pid === unreaped))) problems.set(group, `Could not confirm that process group ${group} stopped: signalling it was not permitted and ps could not list its processes.\n`);
   }
   return problems;
 }
@@ -103,7 +105,9 @@ export async function runLeasedChild(argv, {
   const reaped = () => child.exitCode !== null || child.signalCode !== null;
   // Forget a group once it is gone, so that its id is never signalled again. An
   // id stays reserved while its group has members: after the child is reaped, a
-  // process that holds the child's pid can only be a newcomer.
+  // process that holds the child's pid can only be a newcomer. Kernels hand out
+  // ids in sequence, so with default limits a freed id returns only after at
+  // least 32,000 new processes, far more than can start between two checks.
   const forgetGoneGroups = () => {
     for (const group of groups) {
       if (!exists(-group) || (group === child.pid && reaped() && exists(group))) groups.delete(group);
