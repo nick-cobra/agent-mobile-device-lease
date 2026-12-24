@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -285,6 +285,19 @@ wait; exec { "sleep" } "sleep", "0";`);
   assert.ok(signalled.some(({ signal }) => signal === "SIGKILL"), "the final signal must have been sent and refused");
   assert.equal(stderr, "");
 }));
+
+// This is why process 1 in a macOS listing proves that no live member of a
+// group is missing from it: ps shows all users' processes or does not run.
+test("macOS lists every user's processes or none", { skip: process.platform !== "darwin" }, () => {
+  const args = ["-ax", "-o", "pid=,uid="];
+  const open = spawnSync("/bin/ps", args, { encoding: "utf8" });
+  const owners = new Set(open.stdout.trim().split("\n").map((line) => Number(line.trim().split(/\s+/)[1])));
+  assert.ok(statSync("/bin/ps").mode & 0o4000 && statSync("/bin/ps").uid === 0, "ps must run as root");
+  assert.ok(owners.has(0) && owners.has(process.getuid()) && owners.size > 2, "it must list root, this user and others");
+  const sandboxed = spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", "/bin/ps", ...args], { encoding: "utf8" });
+  assert.notEqual(sandboxed.status, 0);
+  assert.equal(sandboxed.stdout, "");
+});
 
 test("exited members do not explain a refusal on Linux, where a live member may be hidden", { timeout: 60000 }, (t) => fixture(async (f) => {
   const nested = await f.script("nested", ignoreTerm);

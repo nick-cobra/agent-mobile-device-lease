@@ -65,8 +65,11 @@ function descendantGroups(pid, timeoutMs) {
 
 // macOS answers EPERM both for a group that holds only exited, unreaped
 // processes and for a live one that may not be signalled. Describe the second.
-// Linux delivers signals to exited processes, so exited members never explain a
-// refusal there: another member may be alive and hidden from the listing.
+// Exited members explain a refusal only on macOS. Its ps is set-user-ID root and
+// lists every process of every user; a sandbox stops it from running at all, so
+// a listing that shows process 1 has not left out a live member of the group.
+// Linux delivers signals to exited processes, so a refusal there means that
+// another member may be alive and hidden from the listing.
 // `unreaped` is the command's own pid until the command is known to have ended;
 // `isPresent` forgets a group that it finds gone.
 function describeDeniedGroups(denied, unreaped, timeoutMs, isPresent) {
