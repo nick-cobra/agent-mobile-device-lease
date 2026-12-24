@@ -26,8 +26,15 @@ async function bounded(result, timeout = 25000) {
 }
 
 // Always the host's own ps: the stub is only on the PATH of the code under test.
-const stateOf = (pid) => spawnSync("/bin/ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" }).stdout?.trim() ?? "";
-const running = (pid) => stateOf(pid) !== "" && !stateOf(pid).startsWith("Z");
+// ps answers for an absent process with status 1 and no output at all; anything
+// else without a state is a failed inspection, which proves nothing.
+function stateOf(pid) {
+  const { error, status, stdout, stderr } = spawnSync("/bin/ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" });
+  const state = stdout?.trim();
+  if (error || stderr || (status === 0 ? !state : status !== 1 || state)) throw new Error(`Cannot read the state of process ${pid}: ${error?.message ?? stderr ?? status}`);
+  return state;
+}
+const running = (pid) => { const state = stateOf(pid); return state !== "" && !state.startsWith("Z"); };
 const parentAndGroup = (pid) => spawnSync("/bin/ps", ["-p", String(pid), "-o", "ppid=,pgid="], { encoding: "utf8" }).stdout.trim().split(/\s+/).map(Number);
 
 async function fixture(fn) {
@@ -358,6 +365,35 @@ test("a listing that hides the whole command is reported and its own group is st
   await until(() => !running(pid), "the command to stop");
 }));
 
+test("an empty listing is reported as restricted and as failed, and the command's own group is stopped", { timeout: 60000 }, (t) => fixture(async (f) => {
+  await f.stubPs("exit 0");
+  const command = await f.script("command", ignoreTerm);
+  const { result, stderr, pid } = await supervise(t, f, command);
+  assert.deepEqual(result, lostResult);
+  assert.match(stderr, /^ps does not show other users' processes on this host.*\nCannot inspect the command process tree.*\n$/);
+  await until(() => !running(pid), "the command to stop");
+}));
+
+test("a group that disappears while an earlier group is signalled is not signalled", { timeout: 60000 }, (t) => fixture(async (f) => {
+  await f.stubPs('exec /bin/ps "$@"');
+  const nested = await f.script("nested", ignoreTerm);
+  const command = await f.script("command", `${ignoreTerm}spawn(process.execPath,[${JSON.stringify(nested.file)}],{stdio:'ignore',detached:true}).unref();`);
+  let nestedPid, gone = false;
+  const { result, signalled, pid } = await supervise(t, f, command, {
+    ready: async () => { nestedPid = await f.pid(nested); },
+    // Signalling the command, which comes first, coincides with the nested
+    // group's end. A signal sent without another check would be delivered.
+    kill: (kill, target, signal) => {
+      if (target === -nestedPid && signal === 0 && gone) throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      if (target < 0 && target !== -nestedPid && signal === "SIGTERM") gone = true;
+      return kill(target, signal);
+    },
+  });
+  assert.deepEqual(result, lostResult);
+  assert.ok(gone);
+  assert.deepEqual(groupsIn(signalled), [pid], "the nested group must not be signalled");
+}));
+
 test("a refused group that disappears during the next listing is not reported", { timeout: 60000 }, (t) => fixture(async (f) => {
   const command = await f.script("command", "");
   const nested = await f.script("nested", ignoreTerm);
@@ -464,7 +500,7 @@ runLeasedChild([process.execPath,${JSON.stringify(command.file)}],{env:process.e
   assert.equal(stdout.split(`SIGKILL ${gone}\n`).length, 2, stdout);
 }));
 
-for (const [name, output] of [["truncated", '/bin/ps "$@"\nyes "1 0 1 S" | head -c 5000000'], ["unreadable", '/bin/ps "$@"\necho "12 34"'], ["empty", "exit 0"], ["missing the command", 'echo "1 0 1 S"']]) {
+for (const [name, output] of [["truncated", '/bin/ps "$@"\nyes "1 0 1 S" | head -c 5000000'], ["unreadable", '/bin/ps "$@"\necho "12 34"'], ["missing the command", 'echo "1 0 1 S"']]) {
   test(`a listing that is ${name} is reported and the command's own group is stopped`, { timeout: 60000 }, (t) => fixture(async (f) => {
     await f.stubPs(output);
     const leaf = await f.script("leaf", ignoreTerm);

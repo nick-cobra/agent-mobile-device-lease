@@ -33,6 +33,9 @@ async function bounded(result, timeout = 13000) {
 }
 function running(pid) {
   const result = spawnSync("ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" });
+  // Status 1 without any output means that the process is gone. Any other
+  // failure proves nothing.
+  if (result.error || result.stderr || (result.status !== 0 && result.status !== 1)) throw new Error(`Cannot read the state of process ${pid}: ${result.error?.message ?? result.stderr}`);
   return result.status === 0 && result.stdout.trim() && !result.stdout.trim().startsWith("Z");
 }
 async function fixture(fn) {

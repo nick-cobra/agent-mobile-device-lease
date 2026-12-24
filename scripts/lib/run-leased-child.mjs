@@ -38,8 +38,8 @@ function descendantGroups(pid, timeoutMs) {
   // hides a command that runs as another user, but not that command's visible
   // children. Elsewhere a complete listing has to show the unreaped command.
   const restricted = !rows.some((row) => row.pid === 1);
-  if (rows.length === 0 || (!restricted && !rows.some((row) => row.pid === pid))) throw new Error(INSPECTION_FAILED);
   if (restricted) process.stderr.write("ps does not show other users' processes on this host; commands started as another user may still be running.\n");
+  if (rows.length === 0 || (!restricted && !rows.some((row) => row.pid === pid))) throw new Error(INSPECTION_FAILED);
   const descendants = new Set([pid]);
   let changed = true;
   while (changed) {
@@ -126,8 +126,8 @@ export async function runLeasedChild(argv, {
   const signalGroups = (signal) => {
     const denied = [];
     if (!child.pid) return denied;
-    forgetGoneGroups();
     for (const group of groups) {
+      if (!isPresent(group)) continue;
       try { process.kill(-group, signal); }
       catch (error) {
         if (error.code === "EPERM") denied.push(group);
