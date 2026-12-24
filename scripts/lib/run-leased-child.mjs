@@ -60,14 +60,15 @@ function descendantGroups(pid, timeoutMs) {
 // processes and for a live one that may not be signalled. Describe the second.
 // Linux delivers signals to exited processes, so exited members never explain a
 // refusal there: another member may be alive and hidden from the listing.
-// `unreaped` is the command's own pid until the command is known to have ended.
-function describeDeniedGroups(denied, unreaped, timeoutMs) {
-  if (!denied.some((group) => exists(-group))) return new Map();
+// `unreaped` is the command's own pid until the command is known to have ended;
+// `isPresent` forgets a group that it finds gone.
+function describeDeniedGroups(denied, unreaped, timeoutMs, isPresent) {
+  if (!denied.some(isPresent)) return new Map();
   let rows = [];
   try { rows = listProcesses(timeoutMs); } catch {}
   const exitedExplainsRefusal = process.platform === "darwin" && rows.some((row) => row.pid === 1);
   const problems = new Map();
-  for (const group of denied.filter((candidate) => exists(-candidate))) {
+  for (const group of denied.filter(isPresent)) {
     const members = rows.filter((row) => row.group === group);
     if (members.some((row) => !row.exited)) problems.set(group, `Could not stop process group ${group}: signalling it was not permitted and it is still running.\n`);
     else if (!exitedExplainsRefusal || members.length === 0 || (group === unreaped && !members.some((row) => row.pid === unreaped))) problems.set(group, `Could not confirm that process group ${group} stopped: signalling it was not permitted and ps could not list its processes.\n`);
@@ -108,11 +109,11 @@ export async function runLeasedChild(argv, {
   // process that holds the child's pid can only be a newcomer. Kernels hand out
   // ids in sequence, so with default limits a freed id returns only after at
   // least 32,000 new processes, far more than can start between two checks.
-  const forgetGoneGroups = () => {
-    for (const group of groups) {
-      if (!exists(-group) || (group === child.pid && reaped() && exists(group))) groups.delete(group);
-    }
+  const isPresent = (group) => {
+    if (groups.has(group) && (!exists(-group) || (group === child.pid && reaped() && exists(group)))) groups.delete(group);
+    return groups.has(group);
   };
+  const forgetGoneGroups = () => { for (const group of groups) isPresent(group); };
   // Returns the groups that refused the signal; one refusal never keeps the
   // remaining groups from being signalled.
   const signalGroups = (signal) => {
@@ -130,7 +131,7 @@ export async function runLeasedChild(argv, {
     return denied;
   };
   const report = (denied) => {
-    for (const [group, problem] of describeDeniedGroups(denied, reaped() ? undefined : child.pid, inspectionTimeoutMs)) {
+    for (const [group, problem] of describeDeniedGroups(denied, reaped() ? undefined : child.pid, inspectionTimeoutMs, isPresent)) {
       if (!reported.has(group)) process.stderr.write(problem);
       reported.add(group);
     }
@@ -163,7 +164,7 @@ export async function runLeasedChild(argv, {
         }
         const denied = signalGroups("SIGKILL");
         // Let an exited child be reaped before judging what is left.
-        for (let i = 0; i < 20 && denied.some((group) => exists(-group)); i++) await delay(25);
+        for (let i = 0; i < 20 && denied.some(isPresent); i++) await delay(25);
         report(denied);
         // Waiting for a child that cannot be stopped could take forever.
         if (reported.has(child.pid)) { child.unref(); abandon({ code: null, signal: null }); }

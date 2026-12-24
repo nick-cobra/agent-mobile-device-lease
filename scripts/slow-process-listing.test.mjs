@@ -389,6 +389,37 @@ setInterval(()=>{if(existsSync(${JSON.stringify(command.pidFile)}))process.exit(
   assert.match(stderr, new RegExp(`^Could not stop process group ${pid}:.*still running.*\\n$`));
 }));
 
+test("a group seen to be gone while a refused group is checked is not signalled on exit", { timeout: 60000 }, () => fixture(async (f) => {
+  await f.stubPs('exec /bin/ps "$@"');
+  const nested = [await f.script("first", ignoreTerm), await f.script("second", ignoreTerm)];
+  const command = await f.script("command", `for(const file of ${JSON.stringify(nested.map(({ file }) => file))})spawn(process.execPath,[file],{stdio:'ignore',detached:true}).unref();`);
+  // Both nested groups refuse the final signal. The first one checked after
+  // that is gone once, its id exists again, and then the supervisor exits.
+  const supervisor = await f.script("supervisor", `import {readFileSync} from 'node:fs';
+const {runLeasedChild}=await import(${JSON.stringify(new URL("./lib/run-leased-child.mjs", import.meta.url).href)});
+const files=${JSON.stringify([command, ...nested].map(({ pidFile }) => pidFile))};const ready=()=>files.every(existsSync);
+const kill=process.kill.bind(process);const refused=new Set();let gone;
+const fail=(code)=>{throw Object.assign(new Error('kill '+code),{code})};
+process.kill=(target,signal)=>{
+  if(!files.slice(1).some((file)=>existsSync(file)&&-target===Number(readFileSync(file,'utf8'))))return kill(target,signal);
+  if(signal==='SIGKILL'){process.stdout.write('SIGKILL '+-target+'\\n');refused.add(target);fail('EPERM');}
+  if(signal===0&&refused.has(target)&&gone===undefined){gone=target;process.stdout.write('gone '+-target+'\\n');setTimeout(()=>process.exit(9),60);fail('ESRCH');}
+  return signal===0?true:kill(target,signal);
+};
+runLeasedChild([process.execPath,${JSON.stringify(command.file)}],{env:process.env,ownsLease:()=>!ready(),renewLease:async()=>true,heartbeatMs:60000,ownershipPollMs:20});`);
+  const child = spawn(process.execPath, [supervisor.file], { env: f.env, stdio: ["ignore", "pipe", "ignore"] });
+  f.children.add(child);
+  let stdout = "";
+  child.stdout.on("data", (data) => { stdout += data; });
+  const exited = bounded(new Promise((resolve) => child.once("exit", (code) => resolve(code))));
+  for (const file of [command, ...nested]) await f.pid(file);
+  assert.equal(await exited, 9);
+  await until(() => (stdout.match(/SIGKILL/g) ?? []).length >= 3, "the signals sent on exit");
+  const gone = stdout.match(/gone (\d+)/)?.[1];
+  assert.ok(gone, stdout);
+  assert.equal(stdout.split(`SIGKILL ${gone}\n`).length, 2, stdout);
+}));
+
 for (const [name, output] of [["truncated", '/bin/ps "$@"\nyes "1 0 1 S" | head -c 5000000'], ["unreadable", '/bin/ps "$@"\necho "12 34"'], ["empty", "exit 0"], ["missing the command", 'echo "1 0 1 S"']]) {
   test(`a listing that is ${name} is reported and the command's own group is stopped`, { timeout: 60000 }, (t) => fixture(async (f) => {
     await f.stubPs(output);
