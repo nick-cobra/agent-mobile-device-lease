@@ -173,6 +173,7 @@ test("exec returns when its command refuses to be stopped", { timeout: 60000 }, 
   assert.equal(result.code, 1, result.stderr);
   assert.ok(running(pid), "it must return while the command is still running");
   assert.match(result.stderr, /lost/i);
+  assert.doesNotMatch(result.stderr, /was stopped/, "it must not claim that the command was stopped");
   assert.equal(result.stderr.split(`Could not stop process group ${pid}:`).length, 2, result.stderr);
 }));
 
@@ -301,17 +302,17 @@ test("exited members do not explain a refusal on Linux, where a live member may 
   assert.match(stderr, new RegExp(`^Could not confirm that process group ${nestedPid} stopped:.*\\n$`));
 }));
 
-test("a listing that hides other users' processes is reported", { timeout: 60000 }, (t) => fixture(async (f) => {
-  const nested = await f.script("nested", ignoreTerm);
-  const command = await f.script("command", `${ignoreTerm}spawn(process.execPath,[${JSON.stringify(nested.file)}],{stdio:'ignore',detached:true}).unref();`);
-  await f.stubPs(`echo "$(cat '${command.pidFile}') 2 $(cat '${command.pidFile}') S"`);
-  let nestedPid;
-  const { result, stderr, pid, signalled } = await supervise(t, f, command, { ready: async () => { nestedPid = await f.pid(nested); } });
+test("a listing that hides other users' processes is reported and its visible groups are stopped", { timeout: 60000 }, (t) => fixture(async (f) => {
+  const [visible, hidden] = [await f.script("visible", ignoreTerm), await f.script("hidden", ignoreTerm)];
+  const command = await f.script("command", `${ignoreTerm}for(const file of ${JSON.stringify([visible.file, hidden.file])})spawn(process.execPath,[file],{stdio:'ignore',detached:true}).unref();`);
+  await f.stubPs(`pid=$(cat '${command.pidFile}')\nnested=$(cat '${visible.pidFile}')\necho "$pid 2 $pid S"\necho "$nested $pid $nested S"`);
+  let visiblePid, hiddenPid;
+  const { result, stderr, pid, signalled } = await supervise(t, f, command, { ready: async () => { visiblePid = await f.pid(visible); hiddenPid = await f.pid(hidden); } });
   assert.deepEqual(result, lostResult);
   assert.match(stderr, /^ps does not show other users' processes on this host.*may still be running\.\n$/);
-  assert.deepEqual(groupsIn(signalled), [pid]);
-  await until(() => !running(pid), "the command to stop");
-  assert.ok(running(nestedPid));
+  assert.deepEqual(groupsIn(signalled), [pid, visiblePid]);
+  await until(() => !running(pid) && !running(visiblePid), "the visible groups to stop");
+  assert.ok(running(hiddenPid));
 }));
 
 test("a refused group that disappears during the next listing is not reported", { timeout: 60000 }, (t) => fixture(async (f) => {
@@ -329,6 +330,29 @@ test("a refused group that disappears during the next listing is not reported", 
   assert.deepEqual(result, lostResult);
   assert.equal(running(nestedPid), false);
   assert.equal(stderr, "");
+}));
+
+test("a nested group seen to be gone during the grace period is not signalled again", { timeout: 60000 }, (t) => fixture(async (f) => {
+  await f.stubPs('exec /bin/ps "$@"');
+  const nested = await f.script("nested", ignoreTerm);
+  const command = await f.script("command", `${ignoreTerm}spawn(process.execPath,[${JSON.stringify(nested.file)}],{stdio:'ignore',detached:true}).unref();`);
+  let nestedPid, terminatedAt = Infinity, seenGone = false;
+  const { result, signalled } = await supervise(t, f, command, {
+    ready: async () => { nestedPid = await f.pid(nested); },
+    // The nested group is gone for one check early in the grace period; its id
+    // exists again well before the final signal, which must not find it.
+    kill: (kill, target, signal) => {
+      if (target === -nestedPid && signal === "SIGTERM") terminatedAt = performance.now();
+      if (target === -nestedPid && signal === 0 && !seenGone && performance.now() - terminatedAt < 400 && performance.now() > terminatedAt) {
+        seenGone = true;
+        throw Object.assign(new Error("kill ESRCH"), { code: "ESRCH" });
+      }
+      return kill(target, signal);
+    },
+  });
+  assert.deepEqual(result, lostResult);
+  assert.ok(seenGone, "the grace period must check the nested group");
+  assert.deepEqual(signalled.filter(({ group }) => group === nestedPid), [{ group: nestedPid, signal: "SIGTERM" }]);
 }));
 
 test("a group that is already gone when signalled is not signalled again", { timeout: 60000 }, (t) => fixture(async (f) => {

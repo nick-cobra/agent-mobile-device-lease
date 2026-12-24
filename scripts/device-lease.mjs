@@ -1091,7 +1091,7 @@ async function execWithLease() {
   if (lost) {
     fail(
       `This worktree's ${platform} lease on ${deviceId} was lost while the command ran, ` +
-        "so its command process group was stopped and its result rejected. Re-acquire and rerun.",
+        "so its command was told to stop and its result rejected. Re-acquire and rerun.",
     );
   }
 
