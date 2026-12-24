@@ -476,6 +476,16 @@ test("a ps that misses its deadline is reported and only the command's own group
   assert.ok(running(nestedPid), "a group that was never captured is not signalled");
 }));
 
+test("a missed deadline does not claim that a command which refuses to stop was stopped", { timeout: 60000 }, (t) => fixture(async (f) => {
+  await f.stubPs("exec sleep 30");
+  const command = await f.script("command", ignoreTerm);
+  const { result, stderr, pid } = await supervise(t, f, command, { inspectionTimeoutMs: 1000, deny: () => true });
+  assert.deepEqual(result, lostResult);
+  assert.ok(running(pid), "the command must still be running");
+  assert.doesNotMatch(stderr, /is stopped|was stopped/);
+  assert.match(stderr, new RegExp(`^ps did not answer within 1 seconds.*\\nCould not confirm that process group ${pid} stopped:.*\\n$`));
+}));
+
 test("a slow listing never signals an unrelated process or a group led from outside the command", { timeout: 60000 }, (t) => fixture(async (f) => {
   const listed = join(f.root, "listed");
   await f.stubPs(`sleep 2\n/bin/ps "$@" && : > '${listed}'`);

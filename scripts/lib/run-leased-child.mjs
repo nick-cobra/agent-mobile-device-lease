@@ -18,7 +18,7 @@ function listProcesses(timeoutMs) {
     encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024,
   });
   if (result.error?.code === "ETIMEDOUT") {
-    throw new Error(`ps did not answer within ${timeoutMs / 1000} seconds, so only the command's own process group is stopped; commands started in their own process groups may still be running.`);
+    throw new Error(`ps did not answer within ${timeoutMs / 1000} seconds, so exec signals only the command's own process group; commands started in their own process groups may still be running.`);
   }
   if (result.error || result.status !== 0) throw new Error(INSPECTION_FAILED);
   return result.stdout.split("\n").filter((line) => line.trim()).map((line) => {
