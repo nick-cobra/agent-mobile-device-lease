@@ -33,10 +33,11 @@ async function bounded(result, timeout = 13000) {
 }
 function running(pid) {
   const result = spawnSync("ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8" });
-  // Status 1 without any output means that the process is gone. Any other
-  // failure proves nothing.
-  if (result.error || result.stderr || (result.status !== 0 && result.status !== 1)) throw new Error(`Cannot read the state of process ${pid}: ${result.error?.message ?? result.stderr}`);
-  return result.status === 0 && result.stdout.trim() && !result.stdout.trim().startsWith("Z");
+  // Status 1 without any output means that the process is gone. Anything else
+  // without a state is a failed inspection, which proves nothing.
+  const state = result.stdout?.trim();
+  if (result.error || result.stderr || (result.status === 0 ? !state : result.status !== 1 || state)) throw new Error(`Cannot read the state of process ${pid}: ${result.error?.message ?? result.stderr}`);
+  return state !== "" && !state.startsWith("Z");
 }
 async function fixture(fn) {
   const root = await mkdtemp(join(tmpdir(), "ml-loss-"));
